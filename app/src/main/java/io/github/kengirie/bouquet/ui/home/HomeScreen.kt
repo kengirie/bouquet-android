@@ -1,9 +1,5 @@
 package io.github.kengirie.bouquet.ui.home
 
-import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,10 +45,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import io.github.kengirie.bouquet.BouquetApplication
 import io.github.kengirie.bouquet.R
+import io.github.kengirie.bouquet.ui.rememberBrowserLauncher
 import io.github.kengirie.bouquet.viewer.ViewerActivity
 
 /**
@@ -74,41 +73,25 @@ fun HomeScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val openInBrowser = rememberBrowserLauncher()
 
     // Single collector keyed by the ViewModel instance: stays alive across
     // recomposition but stops if the VM is replaced. receiveAsFlow consumes
     // each event exactly once.
-    LaunchedEffect(viewModel) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is HomeViewModel.HomeEvent.LaunchViewer -> {
-                    context.startActivity(
-                        ViewerActivity.newIntent(context, event.addressSegment),
-                    )
-                }
-                is HomeViewModel.HomeEvent.LaunchBrowser -> {
-                    // Allocate a fresh NanoHTTPD listener for this browser
-                    // tab and dispatch ACTION_VIEW pointing at its loopback
-                    // port. No Activity owns this session, so opt into the
-                    // registry's idle-timeout sweep (see Defaults).
-                    val app = context.applicationContext as BouquetApplication
-                    val session = app.sessionRegistry.createSession(
-                        event.addressSegment,
-                        idleTimeout = true,
-                    )
-                    val url = "http://127.0.0.1:${session.port}/"
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    } catch (_: ActivityNotFoundException) {
-                        // No browser installed — close the session we just
-                        // allocated so we don't leak the listener.
-                        app.sessionRegistry.closeSession(session.id)
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.home_browser_not_found),
-                            Toast.LENGTH_LONG,
-                        ).show()
+    // Only while RESUMED: launching from the background is silently blocked by
+    // the system. The channel buffers, so an event that arrives while the app
+    // is away (or a permission dialog is up) is handled on return.
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.events.collect { event ->
+                when (event) {
+                    is HomeViewModel.HomeEvent.LaunchViewer -> {
+                        context.startActivity(
+                            ViewerActivity.newIntent(context, event.addressSegment),
+                        )
                     }
+                    is HomeViewModel.HomeEvent.LaunchBrowser -> openInBrowser(event.addressSegment)
                 }
             }
         }

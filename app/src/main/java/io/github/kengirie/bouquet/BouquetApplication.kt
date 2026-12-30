@@ -1,6 +1,7 @@
 package io.github.kengirie.bouquet
 
 import android.app.Application
+import android.os.SystemClock
 import com.vitorpamplona.quartz.nip01Core.relay.client.NostrClient
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip01Core.relay.sockets.okhttp.BasicOkHttpWebSocket
@@ -100,7 +101,11 @@ class BouquetApplication : Application() {
         )
     }
 
-    val sessionRegistry: SessionRegistry by lazy { SessionRegistry(gatewayDeps) }
+    val sessionRegistry: SessionRegistry by lazy {
+        // Monotonic clock: a wall-clock change must not stretch or cut short
+        // the idle timeout.
+        SessionRegistry(gatewayDeps, clock = SystemClock::elapsedRealtime)
+    }
 
     override fun onTerminate() {
         sessionRegistry.closeAllSessions()

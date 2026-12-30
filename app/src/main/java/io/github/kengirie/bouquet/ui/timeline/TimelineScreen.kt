@@ -1,8 +1,5 @@
 package io.github.kengirie.bouquet.ui.timeline
 
-import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -53,13 +50,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import io.github.kengirie.bouquet.BouquetApplication
 import io.github.kengirie.bouquet.R
 import io.github.kengirie.bouquet.ui.home.OpenTarget
+import io.github.kengirie.bouquet.ui.rememberBrowserLauncher
 import io.github.kengirie.bouquet.viewer.ViewerActivity
 
 /**
@@ -78,42 +78,32 @@ fun TimelineScreen(modifier: Modifier = Modifier) {
     val viewModel: TimelineViewModel = viewModel(factory = TimelineViewModel.Factory)
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val openInBrowser = rememberBrowserLauncher()
     var pendingItem by remember { mutableStateOf<TimelineItem?>(null) }
     val sheetState = rememberModalBottomSheetState()
     val sheetScope = rememberCoroutineScope()
 
-    LaunchedEffect(viewModel) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is TimelineViewModel.TimelineEvent.LaunchViewer -> {
-                    context.startActivity(
-                        ViewerActivity.newIntent(context, event.addressSegment),
-                    )
-                }
-                is TimelineViewModel.TimelineEvent.LaunchBrowser -> {
-                    val app = context.applicationContext as BouquetApplication
-                    val session = app.sessionRegistry.createSession(
-                        event.addressSegment,
-                        idleTimeout = true,
-                    )
-                    val url = "http://127.0.0.1:${session.port}/"
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    } catch (_: ActivityNotFoundException) {
-                        app.sessionRegistry.closeSession(session.id)
+    // Only while RESUMED: launching from the background is silently blocked by
+    // the system. The channel buffers, so an event that arrives while the app
+    // is away (or a permission dialog is up) is handled on return.
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.events.collect { event ->
+                when (event) {
+                    is TimelineViewModel.TimelineEvent.LaunchViewer -> {
+                        context.startActivity(
+                            ViewerActivity.newIntent(context, event.addressSegment),
+                        )
+                    }
+                    is TimelineViewModel.TimelineEvent.LaunchBrowser -> openInBrowser(event.addressSegment)
+                    is TimelineViewModel.TimelineEvent.ResolveFailed -> {
                         Toast.makeText(
                             context,
-                            context.getString(R.string.home_browser_not_found),
+                            context.getString(R.string.timeline_resolve_failed, event.message),
                             Toast.LENGTH_LONG,
                         ).show()
                     }
-                }
-                is TimelineViewModel.TimelineEvent.ResolveFailed -> {
-                    Toast.makeText(
-                        context,
-                        context.getString(R.string.timeline_resolve_failed, event.message),
-                        Toast.LENGTH_LONG,
-                    ).show()
                 }
             }
         }

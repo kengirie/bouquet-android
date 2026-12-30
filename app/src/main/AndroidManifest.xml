@@ -3,6 +3,9 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:name=".BouquetApplication"
@@ -31,6 +34,14 @@
             android:exported="false"
             android:label="@string/app_name"
             android:theme="@style/Theme.Bouquet" />
+        <service
+            android:name=".viewer.BrowserSessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Serves the website the user opened from this app to their browser over a loopback HTTP server, fetching its files on demand while they browse. Runs only while such a site is open; the user can stop it from the notification." />
+        </service>
     </application>
 
 </manifest>

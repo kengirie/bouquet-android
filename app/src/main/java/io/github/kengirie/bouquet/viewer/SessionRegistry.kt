@@ -7,6 +7,9 @@ import io.github.kengirie.bouquet.core.GatewayError
 import io.github.kengirie.bouquet.core.ResolvedSiteResource
 import io.github.kengirie.bouquet.core.resolveSiteResource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayInputStream
 import java.util.UUID
@@ -48,6 +51,14 @@ class SessionRegistry(
 ) {
     private val sessions = ConcurrentHashMap<String, SessionEntry>()
 
+    private val _browserSessionCount = MutableStateFlow(0)
+
+    /**
+     * Number of open browser (idle-timeout) sessions. Drives the lifetime of
+     * [BrowserSessionService].
+     */
+    val browserSessionCount: StateFlow<Int> = _browserSessionCount.asStateFlow()
+
     // Daemon scheduler so it never blocks JVM shutdown. Disabled (null) when
     // sweepIntervalMs <= 0 so unit tests can drive sweepIdleSessions()
     // deterministically without a background ticker.
@@ -74,16 +85,23 @@ class SessionRegistry(
         server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
         val session = ViewerSession(id, addressSegment, server.listeningPort)
         sessions[id] = SessionEntry(server, idleTimeout)
+        publishBrowserSessionCount()
         return session
     }
 
     fun closeSession(id: String) {
-        sessions.remove(id)?.server?.stop()
+        val entry = sessions.remove(id) ?: return
+        publishBrowserSessionCount()
+        entry.server.stop()
     }
+
+    /** Closes every browser session; WebView sessions are left alone. */
+    fun closeBrowserSessions() = closeBrowserSessionsIf { true }
 
     fun closeAllSessions() {
         val snapshot = sessions.toMap()
         sessions.clear()
+        publishBrowserSessionCount()
         snapshot.values.forEach { runCatching { it.server.stop() } }
         scheduler?.shutdownNow()
     }
@@ -97,15 +115,26 @@ class SessionRegistry(
      * than [idleTimeoutMs]. Exposed for tests; the background scheduler
      * calls this on a fixed cadence.
      */
-    fun sweepIdleSessions(nowMs: Long = clock()) {
+    fun sweepIdleSessions(nowMs: Long = clock()) =
+        closeBrowserSessionsIf { nowMs - it.server.lastRequestAtMs > idleTimeoutMs }
+
+    private inline fun closeBrowserSessionsIf(shouldClose: (SessionEntry) -> Boolean) {
         val iterator = sessions.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next().value
-            if (!entry.idleEligible) continue
-            if (nowMs - entry.server.lastRequestAtMs <= idleTimeoutMs) continue
+            if (!entry.idleEligible || !shouldClose(entry)) continue
             iterator.remove()
             runCatching { entry.server.stop() }
         }
+        publishBrowserSessionCount()
+    }
+
+    /**
+     * Call after every change to [sessions]. Counting under the lock means
+     * the last caller always publishes a value that includes all changes.
+     */
+    private fun publishBrowserSessionCount() = synchronized(_browserSessionCount) {
+        _browserSessionCount.value = sessions.values.count { it.idleEligible }
     }
 
     private class SessionEntry(val server: SessionServer, val idleEligible: Boolean)
@@ -186,7 +215,11 @@ private class SessionServer(
     }
 
     private fun gatewayErrorResponse(e: GatewayError, path: String): Response {
-        val nanoStatus = Response.Status.lookup(e.status) ?: Response.Status.INTERNAL_ERROR
+        // NanoHTTPD's enum lacks some codes we use, notably 502.
+        val nanoStatus = Response.Status.lookup(e.status) ?: object : Response.IStatus {
+            override fun getRequestStatus() = e.status
+            override fun getDescription() = "${e.status} ${e.statusText}"
+        }
         val html = renderErrorHtml(
             status = e.status,
             statusText = e.statusText,

@@ -23,4 +23,8 @@
     <string name="timeline_named_default">(no identifier)</string>
     <string name="timeline_resolve_failed">Could not open: %1$s</string>
     <string name="timeline_open_sheet_title">Open in…</string>
+    <string name="browser_session_channel_name">Sites open in browser</string>
+    <string name="browser_session_notification_title">Site open in your browser</string>
+    <string name="browser_session_notification_text">Bouquet is loading its pages. Stops after 10 minutes without activity.</string>
+    <string name="browser_session_notification_stop">Stop</string>
 </resources>

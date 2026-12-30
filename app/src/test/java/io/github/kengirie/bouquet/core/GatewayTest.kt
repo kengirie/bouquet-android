@@ -471,6 +471,35 @@ class GatewayTest {
         }
     }
 
+    @Test
+    fun `unreachable blossom servers throw GatewayError 502 naming the network`() = runTest {
+        val manifest = buildRootSiteEvent(
+            pubkey,
+            paths = listOf("/index.html" to sha256Index),
+            servers = listOf("https://server.example"),
+        )
+        val deps = GatewayDeps(
+            eventCache = FakeEventCache(),
+            blobCache = FakeBlobCache(),
+            fetchRelayList = { _, _ -> null },
+            fetchManifest = { _, _ -> manifest },
+            fetchBlossomList = { _, _ -> null },
+            fetchBlob = { _, _ ->
+                throw BlobServersUnreachableException(java.net.UnknownHostException("x"))
+            },
+        )
+
+        try {
+            resolveSiteResource(npubFor(pubkey), "/", deps)
+            fail("expected GatewayError")
+        } catch (e: GatewayError) {
+            assertEquals(502, e.status)
+            assertEquals("Bad Gateway", e.statusText)
+            assertTrue(e.message!!.contains("Could not download"))
+            assertTrue(e.message!!.contains("UnknownHostException"))
+        }
+    }
+
     // ── 13. Blossom server dedup (manifest + user) ────────────────────────
 
     @Test

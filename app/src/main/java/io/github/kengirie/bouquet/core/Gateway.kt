@@ -7,6 +7,7 @@ import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
 import com.vitorpamplona.quartz.nip65RelayList.AdvertisedRelayListEvent
 import com.vitorpamplona.quartz.nipB7Blossom.BlossomServersEvent
 import io.github.kengirie.bouquet.config.Defaults
+import java.io.IOException
 
 // ── Public types ──────────────────────────────────────────────────────────
 
@@ -102,6 +103,14 @@ class GatewayError(
     val statusText: String,
     message: String,
 ) : Exception(message)
+
+/**
+ * Thrown by `deps.fetchBlob` when no Blossom server gave a complete answer
+ * because of network errors (offline, dead host, timeout), as opposed to
+ * returning `null` when servers answered but none had the blob.
+ */
+class BlobServersUnreachableException(cause: IOException) :
+    IOException("No Blossom server gave a complete answer", cause)
 
 /**
  * Result of fetching a blob from a Blossom server: the raw bytes plus the
@@ -248,12 +257,21 @@ suspend fun resolveSiteResource(
     }
 
     // 7. Fetch the blob.
-    val blobResult = deps.fetchBlob(resolution.sha256, servers)
-        ?: throw GatewayError(
+    val blobResult = try {
+        deps.fetchBlob(resolution.sha256, servers)
+    } catch (e: BlobServersUnreachableException) {
+        throw GatewayError(
             status = 502,
             statusText = "Bad Gateway",
-            message = "Could not fetch file from any Blossom server.",
+            message = "Could not download the file from any Blossom server. The servers may be " +
+                "down, or your connection may be slow or offline. " +
+                "(${e.cause?.javaClass?.simpleName})",
         )
+    } ?: throw GatewayError(
+        status = 502,
+        statusText = "Bad Gateway",
+        message = "Could not fetch file from any Blossom server.",
+    )
 
     // 8. Determine the Content-Type.
     val contentType = getContentType(resolution.resolvedPath, blobResult.contentType)
