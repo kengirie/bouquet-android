@@ -82,6 +82,8 @@ Android 8.0 (API 26) or newer is required.
 3. Tap **Open in browser** or **Open in WebView**.
 4. The app fetches write relays, retrieves the manifest, fetches the Blossom server list, and then renders the site in your browser or the in-app WebView.
 
+While a site is open in your browser, Bouquet shows a notification and keeps running so that pages continue to load. It stops after 10 minutes without activity, or when you tap **Stop**.
+
 ## Build from source
 
 ```bash

@@ -239,6 +239,83 @@ class SessionRegistryTest {
         }
     }
 
+    @Test
+    fun `browserSessionCount tracks only browser sessions`() {
+        val fakeNow = AtomicLong(0L)
+        val registry = SessionRegistry(
+            deps = deps("x".toByteArray()),
+            clock = { fakeNow.get() },
+            idleTimeoutMs = 1_000L,
+            sweepIntervalMs = 0L,
+        )
+        try {
+            assertEquals(0, registry.browserSessionCount.value)
+            registry.createSession(npubFor(pubkey))
+            assertEquals(0, registry.browserSessionCount.value)
+            val first = registry.createSession(npubFor(pubkey), idleTimeout = true)
+            registry.createSession(npubFor(pubkey), idleTimeout = true)
+            assertEquals(2, registry.browserSessionCount.value)
+
+            registry.closeSession(first.id)
+            registry.closeSession(first.id) // closing twice is harmless
+            assertEquals(1, registry.browserSessionCount.value)
+
+            fakeNow.set(1_001L)
+            registry.sweepIdleSessions()
+            assertEquals(0, registry.browserSessionCount.value)
+            assertEquals(1, registry.activeSessionCount)
+        } finally {
+            registry.closeAllSessions()
+        }
+    }
+
+    @Test
+    fun `closeBrowserSessions leaves webview sessions running`() {
+        val registry = SessionRegistry(deps("x".toByteArray()), sweepIntervalMs = 0L)
+        val webView = registry.createSession(npubFor(pubkey))
+        val browser = registry.createSession(npubFor(pubkey), idleTimeout = true)
+        try {
+            registry.closeBrowserSessions()
+            assertEquals(0, registry.browserSessionCount.value)
+            assertSessionGone(browser.port)
+            val request = Request.Builder().url("http://127.0.0.1:${webView.port}/").build()
+            httpClient.newCall(request).execute().use { assertEquals(200, it.code) }
+        } finally {
+            registry.closeAllSessions()
+        }
+    }
+
+    @Test
+    fun `blob failure is sent as a real 502`() {
+        val registry = SessionRegistry(
+            deps("x".toByteArray()).copy(fetchBlob = { _, _ -> null }),
+            sweepIntervalMs = 0L,
+        )
+        val session = registry.createSession(npubFor(pubkey))
+        try {
+            val request = Request.Builder().url("http://127.0.0.1:${session.port}/").build()
+            httpClient.newCall(request).execute().use { resp ->
+                assertEquals(502, resp.code)
+                // NanoHTTPD pads every status line with a trailing space.
+                assertEquals("Bad Gateway", resp.message.trim())
+            }
+        } finally {
+            registry.closeAllSessions()
+        }
+    }
+
+    @Test
+    fun `browserSessionCount drops to zero on a single close and on closeAll`() {
+        val registry = SessionRegistry(deps("x".toByteArray()), sweepIntervalMs = 0L)
+        val only = registry.createSession(npubFor(pubkey), idleTimeout = true)
+        registry.closeSession(only.id)
+        assertEquals(0, registry.browserSessionCount.value)
+
+        registry.createSession(npubFor(pubkey), idleTimeout = true)
+        registry.closeAllSessions()
+        assertEquals(0, registry.browserSessionCount.value)
+    }
+
     private fun assertSessionGone(port: Int) {
         val request = Request.Builder()
             .url("http://127.0.0.1:$port/")

@@ -1,10 +1,12 @@
 package io.github.kengirie.bouquet.blossom
 
 import io.github.kengirie.bouquet.config.Defaults
+import io.github.kengirie.bouquet.core.BlobServersUnreachableException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
@@ -57,8 +59,12 @@ class BlossomFetcher(private val client: OkHttpClient) {
      *  - Trailing `/` on a server URL is stripped before path concatenation.
      *  - HTTP status outside 200..299 is treated as a miss; we move on.
      *  - SHA mismatch is treated as a miss; we move on.
-     *  - Any IOException / timeout / other throwable is swallowed and we
-     *    move on to the next server.
+     *  - Any IOException / timeout / other throwable is a miss too; we move
+     *    on to the next server.
+     *
+     * @throws BlobServersUnreachableException if no server gave a complete
+     *   answer and at least one failed with an IOException, so callers can
+     *   tell "no network" from "nobody has this blob".
      */
     suspend fun fetchBlob(
         sha256: String,
@@ -75,6 +81,8 @@ class BlossomFetcher(private val client: OkHttpClient) {
             .build()
 
         val expected = sha256.lowercase()
+        var anyServerAnswered = false
+        var networkFailure: IOException? = null
 
         for (server in servers) {
             val baseUrl = server.removeSuffix("/")
@@ -84,11 +92,18 @@ class BlossomFetcher(private val client: OkHttpClient) {
                 try {
                     val request = Request.Builder().url(url).get().build()
                     callClient.newCall(request).execute().use { response ->
-                        if (response.code !in 200..299) return@use null
+                        if (response.code !in 200..299) {
+                            anyServerAnswered = true
+                            return@use null
+                        }
                         val bytes = response.body.bytes()
+                        anyServerAnswered = true
                         if (!verifyBlobIntegrity(bytes, expected)) return@use null
                         BlobResult(bytes, response.header("Content-Type"))
                     }
+                } catch (e: IOException) {
+                    networkFailure = e
+                    null
                 } catch (_: Throwable) {
                     null
                 }
@@ -97,6 +112,7 @@ class BlossomFetcher(private val client: OkHttpClient) {
             if (result != null) return result
         }
 
+        networkFailure?.let { if (!anyServerAnswered) throw BlobServersUnreachableException(it) }
         return null
     }
 
