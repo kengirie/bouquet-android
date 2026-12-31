@@ -40,7 +40,7 @@ sealed class TimelineEntry {
         val identifier: String = event.identifier()
         // NIP-5A canonical subdomain label: <pubkeyB36 50 chars><dTag>.
         // encodePubkeyB36 returns null only when the pubkey hex is malformed,
-        // which should never happen for an event already verified by Quartz —
+        // which should never happen for an event verified by fetchMany —
         // but in case it does, fall back to the raw pubkey so the resolve
         // pipeline can surface a proper error rather than crashing here.
         override val addressSegment: String =

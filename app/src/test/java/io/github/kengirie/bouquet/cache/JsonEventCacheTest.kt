@@ -224,6 +224,20 @@ class JsonEventCacheTest {
         assertNull(cache.get("anything"))
     }
 
+    @Test
+    fun `file saved before signatures were checked is discarded`() = runTest {
+        JsonEventCache(cacheFile(), ttlMs).run {
+            set("k", buildRootSite())
+            flush()
+        }
+        val current = cacheFile().readText()
+        val old = current.replace("\"version\":2", "\"version\":1")
+        assertTrue(old != current)
+        cacheFile().writeText(old)
+
+        assertNull(JsonEventCache(cacheFile(), ttlMs).get("k", allowStale = true))
+    }
+
     // ── 12. Garbage file → empty cache, no crash ──────────────────────────
 
     @Test

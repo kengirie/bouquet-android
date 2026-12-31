@@ -223,7 +223,7 @@ class JsonEventCache(
 
     private fun serializeFile(snapshot: Map<String, Entry>): String {
         // The container shape is:
-        //   { "version": 1, "entries": [ ["key", { "event": "<json>", "savedAt": 123 }], ... ] }
+        //   { "version": 2, "entries": [ ["key", { "event": "<json>", "savedAt": 123 }], ... ] }
         // We delegate to Jackson for correct string escaping, but build the
         // tree manually so we never round-trip the embedded event JSON
         // through Jackson's `JsonNode` (the embedded JSON was produced by
@@ -303,7 +303,9 @@ class JsonEventCache(
 
 
     companion object {
-        private const val FILE_FORMAT_VERSION = 1
+        // 2: version 1 files may hold events saved before signatures were
+        // checked, so they are discarded.
+        private const val FILE_FORMAT_VERSION = 2
         private val MAPPER: ObjectMapper = ObjectMapper()
     }
 }
