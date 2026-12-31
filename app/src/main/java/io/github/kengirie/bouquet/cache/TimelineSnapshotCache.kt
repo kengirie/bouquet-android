@@ -113,7 +113,9 @@ class TimelineSnapshotCache(private val file: File) {
     }
 
     companion object {
-        private const val FILE_FORMAT_VERSION = 1
+        // 2: version 1 files may hold events saved before signatures were
+        // checked, so they are discarded.
+        private const val FILE_FORMAT_VERSION = 2
         private val MAPPER: ObjectMapper = ObjectMapper()
     }
 }
