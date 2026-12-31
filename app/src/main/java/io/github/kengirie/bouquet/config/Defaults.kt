@@ -11,7 +11,7 @@ object Defaults {
     val DEFAULT_RELAY_URLS = listOf(
         "wss://nsite.run",
         "wss://relay.damus.io",
-        "wss://relay.nostr.band",
+        "wss://relay.ditto.pub",
         "wss://nos.lol",
         "wss://purplepag.es",
     )
