@@ -14,6 +14,7 @@ import com.vitorpamplona.quartz.nip01Core.relay.sockets.okhttp.BasicOkHttpWebSoc
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
 import com.vitorpamplona.quartz.nip5aStaticWebsites.NamedSiteEvent
 import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
+import io.github.kengirie.bouquet.config.Defaults
 import io.github.kengirie.bouquet.core.SiteAddress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,11 +34,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.Closeable
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.measureTimedValue
 
 /**
  * Checks that events a relay forged, altered or picked wrongly never get past
- * [fetchOne] / [fetchMany]. Uses really signed events and real WebSocket
- * relays, so it also covers Quartz's parsing and signature check.
+ * [fetchOne] / [fetchMany], and that a failing relay does not hold them up.
+ * Uses really signed events and real WebSocket relays, so it also covers
+ * Quartz's parsing, signature check and connection handling.
  */
 class RelayFetcherTest {
     private val author = NostrSignerSync(KeyPair())
@@ -46,7 +53,7 @@ class RelayFetcherTest {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val http = OkHttpClient()
     private val client = NostrClient(BasicOkHttpWebSocket.Builder { _ -> http }, scope)
-    private val relays = mutableListOf<MockWebServer>()
+    private val relays = mutableListOf<Closeable>()
 
     private val rootFilter = Filter(kinds = listOf(RootSiteEvent.KIND), authors = listOf(author.pubKey))
 
@@ -158,6 +165,114 @@ class RelayFetcherTest {
         assertEquals(listOf(root.id), got.map { it.id })
     }
 
+    // ── Failing relays ────────────────────────────────────────────────────
+
+    @Test
+    fun `fetchMany does not wait for a relay that failed`() = runBlocking {
+        val root = rootSite(author)
+        val failures = mapOf(
+            "HTTP 503" to rejectingRelay(),
+            "connection refused" to refusingRelay(),
+            "drops the connection after the REQ" to relay { ws, _ -> ws.cancel() },
+            "CLOSED" to relay { ws, subId -> ws.send("""["CLOSED","$subId","auth-required: no"]""") },
+        )
+        for ((name, failing) in failures) {
+            // The second query matters too: after a 503 Quartz has stopped
+            // trying the relay and would not report the failure again.
+            for (attempt in 1..2) {
+                val got = assertFasterThan(TIMEOUT_MS / 2, "$name, query $attempt") {
+                    client.fetchMany(setOf(failing, relay(root)), rootFilter, TIMEOUT_MS, connectGraceMs = TIMEOUT_MS)
+                }
+                assertEquals(name, listOf(root.id), got.map { it.id })
+            }
+        }
+    }
+
+    @Test
+    fun `fetchOne gives up as soon as every relay has answered or failed`() = runBlocking {
+        val all = setOf(relay(), rejectingRelay(), refusingRelay(), relay { ws, _ -> ws.cancel() })
+        for (attempt in 1..2) {
+            assertNull(assertFasterThan(TIMEOUT_MS / 2, "query $attempt") { client.fetchOne(all, rootFilter, TIMEOUT_MS) })
+        }
+    }
+
+    @Test
+    fun `fetchMany gives up as soon as every relay has failed`() = runBlocking {
+        val got = assertFasterThan(TIMEOUT_MS / 2, "all failed") {
+            client.fetchMany(setOf(rejectingRelay(), refusingRelay()), rootFilter, TIMEOUT_MS)
+        }
+        assertEquals(emptyList<Event>(), got)
+    }
+
+    @Test
+    fun `events sent just before a relay drops the connection are kept`() = runBlocking {
+        // Big enough that many are still being processed when the drop is noticed.
+        val events = List(30) { namedSite(author, "site$it", paths = 1_000) }
+        val dropping = relay { ws, subId ->
+            events.forEach { ws.send("""["EVENT","$subId",${it.toJson()}]""") }
+            while (ws.queueSize() > 0) Thread.sleep(1)
+            ws.cancel()
+        }
+        val got = assertFasterThan(TIMEOUT_MS / 2, "drop") {
+            client.fetchMany(setOf(dropping), Filter(kinds = listOf(NamedSiteEvent.KIND)), TIMEOUT_MS)
+        }
+        assertEquals(events.map { it.id }.toSet(), got.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `a relay that drops a reused connection is asked again`() = runBlocking {
+        val root = rootSite(author)
+        val reqs = AtomicInteger()
+        val stale = relay { ws, subId ->
+            if (reqs.incrementAndGet() == 2) ws.cancel() else ws.answer(subId, root)
+        }
+        assertEquals(root.id, client.fetchOne(setOf(stale), rootFilter, TIMEOUT_MS)?.id)
+        assertEquals(root.id, client.fetchOne(setOf(stale), rootFilter, TIMEOUT_MS)?.id)
+        assertEquals(3, reqs.get())
+    }
+
+    @Test
+    fun `fetchMany stops waiting for an unreachable relay once another has answered`() = runBlocking {
+        val root = rootSite(author)
+        val got = assertFasterThan(TIMEOUT_MS / 2, "unreachable") {
+            client.fetchMany(setOf(unreachableRelay(), relay(root)), rootFilter, TIMEOUT_MS, connectGraceMs = 500)
+        }
+        assertEquals(listOf(root.id), got.map { it.id })
+    }
+
+    @Test
+    fun `fetchMany waits for a relay that connected but answers late`() = runBlocking {
+        val root = rootSite(author)
+        val late = relay(root, delayMs = 2_000)
+        val got = client.fetchMany(setOf(relay(), late), rootFilter, TIMEOUT_MS, connectGraceMs = 500)
+        assertEquals(listOf(root.id), got.map { it.id })
+    }
+
+    @Test
+    fun `fetchMany waits for slow connections while no relay has answered`() = runBlocking {
+        val root = rootSite(author)
+        val slow = relay(root, connectDelayMs = 2_000)
+        val got = client.fetchMany(setOf(slow, rejectingRelay()), rootFilter, TIMEOUT_MS, connectGraceMs = 500)
+        assertEquals(listOf(root.id), got.map { it.id })
+    }
+
+    @Test
+    fun `fetchOne waits for a relay that is slow to connect`() = runBlocking {
+        val root = rootSite(author)
+        val slow = relay(root, connectDelayMs = Defaults.TIMELINE_CONNECT_GRACE_MS + 1_000)
+        assertEquals(root.id, client.fetchOne(setOf(relay(), rejectingRelay(), slow), rootFilter)?.id)
+    }
+
+    @Test
+    fun `timeout still ends a query that nobody answers`() = runBlocking {
+        val silent = relay { _, _ -> }
+        val got = assertFasterThan(TIMEOUT_MS / 2, "silent") {
+            client.fetchMany(setOf(silent, unreachableRelay(), relay(rootSite(author))), rootFilter, timeoutMs = 1_000)
+        }
+        assertEquals(1, got.size)
+        assertNull(assertFasterThan(TIMEOUT_MS / 2, "silent") { client.fetchOne(setOf(silent), rootFilter, timeoutMs = 1_000) })
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────
 
     private val pathTag = arrayOf("path", "/index.html", "a".repeat(64))
@@ -165,8 +280,8 @@ class RelayFetcherTest {
     private fun rootSite(signer: NostrSignerSync): Event =
         signer.sign<RootSiteEvent>(1_700_000_000L, RootSiteEvent.KIND, arrayOf(pathTag), "")
 
-    private fun namedSite(signer: NostrSignerSync, d: String): Event =
-        signer.sign<NamedSiteEvent>(1_700_000_000L, NamedSiteEvent.KIND, arrayOf(arrayOf("d", d), pathTag), "")
+    private fun namedSite(signer: NostrSignerSync, d: String, paths: Int = 1): Event =
+        signer.sign<NamedSiteEvent>(1_700_000_000L, NamedSiteEvent.KIND, arrayOf(arrayOf("d", d)) + Array(paths) { pathTag }, "")
 
     private fun Event.copy(
         id: String = this.id,
@@ -177,23 +292,61 @@ class RelayFetcherTest {
 
     private fun Event.withRecomputedId() = copy(id = EventHasher.hashId(pubKey, createdAt, kind, tags, content))
 
+    private suspend fun <T> assertFasterThan(limitMs: Long, message: String, block: suspend () -> T): T {
+        val (value, took) = measureTimedValue { block() }
+        assertTrue("$message: took $took", took < limitMs.milliseconds)
+        return value
+    }
+
     /** A relay that answers every REQ with [events] followed by EOSE. */
-    private fun relay(vararg events: Event, delayMs: Long = 0): NormalizedRelayUrl {
+    private fun relay(vararg events: Event, delayMs: Long = 0, connectDelayMs: Long = 0): NormalizedRelayUrl =
+        relay(connectDelayMs) { webSocket, subId ->
+            Thread.sleep(delayMs)
+            webSocket.answer(subId, *events)
+        }
+
+    private fun WebSocket.answer(subId: String, vararg events: Event) {
+        events.forEach { send("""["EVENT","$subId",${it.toJson()}]""") }
+        send("""["EOSE","$subId"]""")
+    }
+
+    /** A relay that handles every REQ with [onReq], given the subscription id. */
+    private fun relay(connectDelayMs: Long = 0, onReq: (WebSocket, String) -> Unit): NormalizedRelayUrl {
         val listener = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val subId = Regex("""^\["REQ","([^"]+)"""").find(text)?.groupValues?.get(1) ?: return
-                Thread.sleep(delayMs)
-                events.forEach { webSocket.send("""["EVENT","$subId",${it.toJson()}]""") }
-                webSocket.send("""["EOSE","$subId"]""")
+                onReq(webSocket, subId)
             }
         }
+        return server {
+            Thread.sleep(connectDelayMs)
+            MockResponse.Builder().webSocketUpgrade(listener).build()
+        }
+    }
+
+    /** A server that turns WebSocket connections down. */
+    private fun rejectingRelay() = server { MockResponse.Builder().code(503).build() }
+
+    /** Nothing listens on this port any more. */
+    private fun refusingRelay() = localRelay(ServerSocket(0).use { it.localPort })
+
+    /** Takes the TCP connection but never says anything. */
+    private fun unreachableRelay() = localRelay(ServerSocket(0).also { relays += it }.localPort)
+
+    private fun server(respond: () -> MockResponse): NormalizedRelayUrl {
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest) =
-                MockResponse.Builder().webSocketUpgrade(listener).build()
+            override fun dispatch(request: RecordedRequest) = respond()
         }
         server.start()
         relays += server
-        return RelayUrlNormalizer.normalize("ws://127.0.0.1:${server.port}/")
+        return localRelay(server.port)
+    }
+
+    private fun localRelay(port: Int) = RelayUrlNormalizer.normalize("ws://127.0.0.1:$port/")
+
+    private companion object {
+        /** Far longer than any query here should take. */
+        const val TIMEOUT_MS = 8_000L
     }
 }
