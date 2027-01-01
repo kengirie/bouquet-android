@@ -47,9 +47,9 @@ class SessionRegistryTest {
 
     private class MemBlobCache : BlobCacheAdapter {
         val store = ConcurrentHashMap<String, CachedBlob>()
-        override suspend fun get(sha256: String): CachedBlob? = store[sha256]
-        override suspend fun set(sha256: String, body: ByteArray, contentType: String) {
-            store[sha256] = CachedBlob(body, contentType)
+        override suspend fun get(author: String, sha256: String): CachedBlob? = store[author + sha256]
+        override suspend fun set(author: String, sha256: String, body: ByteArray, contentType: String) {
+            store[author + sha256] = CachedBlob(body, contentType)
         }
     }
 

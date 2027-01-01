@@ -2,12 +2,12 @@ package io.github.kengirie.bouquet.blossom
 
 import io.github.kengirie.bouquet.config.Defaults
 import io.github.kengirie.bouquet.core.BlobServersUnreachableException
+import io.github.kengirie.bouquet.core.sha256Hex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
@@ -98,7 +98,7 @@ class BlossomFetcher(private val client: OkHttpClient) {
                         }
                         val bytes = response.body.bytes()
                         anyServerAnswered = true
-                        if (!verifyBlobIntegrity(bytes, expected)) return@use null
+                        if (sha256Hex(bytes) != expected) return@use null
                         BlobResult(bytes, response.header("Content-Type"))
                     }
                 } catch (e: IOException) {
@@ -114,25 +114,5 @@ class BlossomFetcher(private val client: OkHttpClient) {
 
         networkFailure?.let { if (!anyServerAnswered) throw BlobServersUnreachableException(it) }
         return null
-    }
-
-    private fun verifyBlobIntegrity(bytes: ByteArray, expectedHexLower: String): Boolean {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        val actual = digest.toHexLower()
-        return actual == expectedHexLower
-    }
-
-    private fun ByteArray.toHexLower(): String {
-        val sb = StringBuilder(size * 2)
-        for (b in this) {
-            val v = b.toInt() and 0xff
-            sb.append(HEX_CHARS[v ushr 4])
-            sb.append(HEX_CHARS[v and 0x0f])
-        }
-        return sb.toString()
-    }
-
-    companion object {
-        private val HEX_CHARS = "0123456789abcdef".toCharArray()
     }
 }

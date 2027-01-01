@@ -8,16 +8,21 @@ import com.vitorpamplona.quartz.nip5aStaticWebsites.NamedSiteEvent
 import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
 import com.vitorpamplona.quartz.nip65RelayList.AdvertisedRelayListEvent
 import com.vitorpamplona.quartz.nipB7Blossom.BlossomServersEvent
+import io.github.kengirie.bouquet.cache.InMemoryBlobCacheAdapter
 import io.github.kengirie.bouquet.config.Defaults
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 
 /**
  * Unit tests for [resolveSiteResource] and the cache-key helpers.
@@ -216,19 +221,12 @@ class GatewayTest {
         // Caches populated.
         assertTrue(eventCache.sets.contains("relay:$pubkey"))
         assertTrue(eventCache.sets.contains("manifest:$pubkey"))
-        assertTrue(eventCache.sets.contains("blossom:$pubkey"))
         assertTrue(blobCache.sets.contains(sha256Index))
         // Cached blob has the resolved content-type stored.
         assertEquals("text/html; charset=utf-8", blobCache.store[sha256Index]!!.contentType)
 
-        // Server list = manifest + user (no built-in defaults; NIP-5A
-        // requires 404 if both sources are empty, so the gateway never
-        // injects fallback servers).
-        assertNotNull(blobServersUsed)
-        assertEquals(
-            listOf("https://manifest.server", "https://user.server"),
-            blobServersUsed,
-        )
+        // The server in the manifest had it, so nobody else was asked.
+        assertEquals(listOf("https://manifest.server"), blobServersUsed)
     }
 
     // ── 6. Happy path (naddr / named site) ────────────────────────────────
@@ -445,6 +443,196 @@ class GatewayTest {
         }
     }
 
+    // ── Lookups that find nothing ─────────────────────────────────────────
+
+    /** A site with one file per hash, whose author publishes neither a relay nor a server list. */
+    private inner class SiteWithoutLists(
+        files: Int,
+        servers: List<String> = listOf("https://server.example"),
+        private val answer: () -> Event? = { null },
+    ) {
+        var relayListFetches = 0
+        var blossomListFetches = 0
+        var time = 0L
+        val paths = (1..files).map { "/$it.html" to "%064x".format(it) }
+        val deps = GatewayDeps(
+            eventCache = FakeEventCache(),
+            blobCache = FakeBlobCache(),
+            fetchRelayList = { _, _ -> relayListFetches++; answer() },
+            fetchManifest = { _, _ -> buildRootSiteEvent(pubkey, paths, servers) },
+            fetchBlossomList = { _, _ -> blossomListFetches++; answer() },
+            fetchBlob = { _, _ -> BlobFetchResult("x".toByteArray(), null) },
+            failedLookups = FailedLookups(ttlMs = 1_000, now = { time }),
+        )
+
+        suspend fun openAll() = paths.map { (path, _) ->
+            try {
+                resolveSiteResource(npubFor(pubkey), path, deps).status
+            } catch (e: GatewayError) {
+                e.status
+            }
+        }
+    }
+
+    @Test
+    fun `lists that do not exist are looked up once for all files of a site`() = runTest {
+        val site = SiteWithoutLists(files = 8, servers = emptyList())
+        assertEquals(List(8) { 404 }, site.openAll())
+        assertEquals(1, site.relayListFetches)
+        assertEquals(1, site.blossomListFetches)
+    }
+
+    @Test
+    fun `lists that did not exist are looked up again after a while`() = runTest {
+        val site = SiteWithoutLists(files = 2)
+        site.time = 5_000
+        SiteLookup(SiteAddress.Root(pubkey), site.deps).relays()
+        site.time = 5_999
+        SiteLookup(SiteAddress.Root(pubkey), site.deps).relays()
+        assertEquals(1, site.relayListFetches)
+        site.time = 6_000
+        SiteLookup(SiteAddress.Root(pubkey), site.deps).relays()
+        assertEquals(2, site.relayListFetches)
+    }
+
+    @Test
+    fun `without an answer, lists are not looked up again for every file either`() = runTest {
+        val site = SiteWithoutLists(files = 3, servers = emptyList()) { throw NoRelayAnsweredException() }
+        assertEquals(List(3) { 502 }, site.openAll())
+        assertEquals(1, site.relayListFetches)
+        assertEquals(1, site.blossomListFetches)
+    }
+
+    @Test
+    fun `what one author lacks is not assumed of another`() = runTest {
+        val site = SiteWithoutLists(files = 1)
+        SiteLookup(SiteAddress.Root(pubkey), site.deps).blossomServers()
+        SiteLookup(SiteAddress.Root("b".repeat(64)), site.deps).blossomServers()
+        assertEquals(2, site.blossomListFetches)
+    }
+
+    @Test
+    fun `relays are not looked up for a file that is saved`() = runTest {
+        val site = SiteWithoutLists(files = 1)
+        site.openAll()
+        site.time = 1_000_000
+        site.openAll()
+        assertEquals(1, site.relayListFetches)
+    }
+
+    @Test
+    fun `an opened site keeps working when its manifest cannot be renewed`() = runTest {
+        for (answer in listOf<() -> Event?>({ null }, { throw NoRelayAnsweredException() })) {
+            var fetches = 0
+            val cache = FakeEventCache()
+            val site = SiteWithoutLists(files = 5)
+            val original = site.deps.fetchManifest
+            site.deps.copy(eventCache = cache).let { SiteLookup(SiteAddress.Root(pubkey), it).manifest() }
+            cache.moveToStale("manifest:$pubkey")
+
+            val deps = site.deps.copy(eventCache = cache, fetchManifest = { _, _ -> fetches++; answer() })
+            for ((path, _) in site.paths) {
+                assertEquals(200, resolveSiteResource(npubFor(pubkey), path, deps).status)
+            }
+            assertEquals("not for every file", 1, fetches)
+
+            // After a while it tries again, and finds the manifest.
+            site.time += 1_000
+            var renewed = false
+            val online = deps.copy(fetchManifest = { address, relays -> renewed = true; original(address, relays) })
+            resolveSiteResource(npubFor(pubkey), "/1.html", online)
+            assertTrue(renewed)
+        }
+    }
+
+    @Test
+    fun `it is not said that something does not exist if no relay answered`() = runTest {
+        suspend fun errorOf(deps: GatewayDeps) =
+            assertThrows(GatewayError::class.java) { runBlocking { resolveSiteResource(npubFor(pubkey), "/1.html", deps) } }
+
+        val noManifest = SiteWithoutLists(files = 1).deps.copy(fetchManifest = { _, _ -> throw NoRelayAnsweredException() })
+        val noServers = SiteWithoutLists(files = 1, servers = emptyList()) { throw NoRelayAnsweredException() }.deps
+        for (deps in listOf(noManifest, noServers)) {
+            assertEquals(502, errorOf(deps).status)
+            assertTrue(errorOf(deps).message!!.startsWith("No relay answered"))
+        }
+    }
+
+    @Test
+    fun `the newest manifest is kept`() = runTest {
+        val now = System.currentTimeMillis() / 1000
+        fun manifest(createdAt: Long, id: Int = 5) =
+            RootSiteEvent("%064x".format(id), pubkey, createdAt, emptyArray(), "", "0".repeat(128))
+
+        /** Which one is used after [first] and then [second] came from the relays. */
+        suspend fun after(first: Event, second: Event): Event? {
+            var onRelay = first
+            val deps = SiteWithoutLists(files = 1).deps.copy(eventCache = FakeEventCache(), fetchManifest = { _, _ -> onRelay })
+            val lookup = SiteLookup(SiteAddress.Root(pubkey), deps, refresh = true)
+            assertSame(first, lookup.manifest())
+            onRelay = second
+            val latest = lookup.manifest()
+            assertSame("the gateway serves the same one", latest, SiteLookup(SiteAddress.Root(pubkey), deps).manifest())
+            return latest
+        }
+
+        val older = manifest(now - 200)
+        val newer = manifest(now - 100)
+        assertSame(newer, after(older, newer))
+        // A relay that lags behind must not bring back the old site.
+        assertSame(newer, after(newer, older))
+        // Same date: the lower id counts.
+        val low = manifest(now - 100, id = 1)
+        assertSame(low, after(newer, low))
+        assertSame(low, after(low, newer))
+        // An author who got the date wrong can still publish a new version.
+        assertSame(newer, after(manifest(now * 1000), newer))
+        assertSame(newer, after(manifest(now + 3_600), newer))
+    }
+
+    @Test
+    fun `a site cannot find out which files of other authors are saved`() = runTest {
+        val site = SiteWithoutLists(files = 1)
+        val cache = InMemoryBlobCacheAdapter()
+        val visited = site.deps.copy(blobCache = cache)
+        assertEquals(200, resolveSiteResource(npubFor(pubkey), "/1.html", visited).status)
+
+        assertNotNull(cache.get(pubkey, site.paths.single().second))
+
+        // Another author names the same file, but it is not on their server.
+        val probing = visited.copy(eventCache = FakeEventCache(), fetchBlob = { _, _ -> null })
+        val other = npubFor("b".repeat(64))
+        val error = assertThrows(GatewayError::class.java) { runBlocking { resolveSiteResource(other, "/1.html", probing) } }
+        assertEquals(502, error.status)
+    }
+
+    @Test
+    fun `a site whose author moved to other relays is found when it is opened`() = runTest {
+        for (answerOfOldRelays in listOf<() -> Event?>({ null }, { throw NoRelayAnsweredException() })) {
+            val cache = FakeEventCache()
+            val manifest = buildRootSiteEvent(pubkey, emptyList(), emptyList())
+            var list = buildRelayListEvent(pubkey, listOf("wss://old.example" to "write"))
+            var listFetches = 0
+            val askedForLists = mutableListOf<Set<String>>()
+            val deps = SiteWithoutLists(files = 1).deps.copy(
+                eventCache = cache,
+                fetchRelayList = { _, _ -> listFetches++; list },
+                fetchManifest = { _, relays ->
+                    if (relays.any { "new.example" in it.url }) manifest else answerOfOldRelays()
+                },
+                fetchBlossomList = { _, relays -> askedForLists += relays.map { it.url }.toSet(); null },
+            )
+            SiteLookup(SiteAddress.Root(pubkey), deps).relays()
+            list = buildRelayListEvent(pubkey, listOf("wss://new.example" to "write"), createdAt = 1_700_000_001L)
+
+            val lookup = SiteLookup(SiteAddress.Root(pubkey), deps, refresh = true)
+            assertSame(manifest, lookup.manifest())
+            assertEquals(2, listFetches)
+            lookup.blossomServers()
+            assertEquals(listOf(setOf("wss://new.example/")), askedForLists)
+        }
+    }
+
     // ── 12. All Blossom servers fail → 502 ────────────────────────────────
 
     @Test
@@ -509,7 +697,7 @@ class GatewayTest {
     // ── 13. Blossom server dedup (manifest + user) ────────────────────────
 
     @Test
-    fun `blossom server dedup merges manifest and user sources`() = runTest {
+    fun `servers of the author are tried after those in the manifest, each once`() = runTest {
         val manifest = buildRootSiteEvent(
             pubkey,
             paths = listOf("/index.html" to sha256Index),
@@ -517,10 +705,10 @@ class GatewayTest {
         )
         val blossomList = buildBlossomListEvent(
             pubkey,
-            servers = listOf("https://server2.example", "https://server3.example"),
+            servers = listOf("https://server2.example", "https://server3.example", "https://server4.example"),
         )
 
-        var seenServers: List<String>? = null
+        val seenServers = mutableListOf<List<String>>()
         val deps = GatewayDeps(
             eventCache = FakeEventCache(),
             blobCache = FakeBlobCache(),
@@ -528,22 +716,60 @@ class GatewayTest {
             fetchManifest = { _, _ -> manifest },
             fetchBlossomList = { _, _ -> blossomList },
             fetchBlob = { _, servers ->
-                seenServers = servers
-                BlobFetchResult("x".toByteArray(), null)
+                seenServers += servers
+                if ("https://server4.example" in servers) BlobFetchResult("x".toByteArray(), null) else null
             },
         )
 
-        resolveSiteResource(npubFor(pubkey), "/", deps)
+        assertEquals(200, resolveSiteResource(npubFor(pubkey), "/", deps).status)
 
-        assertNotNull(seenServers)
-        // First-seen wins on trailing-slash dedup. server2.example comes
-        // from the manifest with a trailing slash, and that form is kept.
+        // The trailing slash does not make server2.example another server.
         val expected = listOf(
-            "https://server1.example",
-            "https://server2.example/",
-            "https://server3.example",
+            listOf("https://server1.example", "https://server2.example/"),
+            listOf("https://server3.example", "https://server4.example"),
         )
         assertEquals(expected, seenServers)
+    }
+
+    @Test
+    fun `the server list of the author is only looked up when needed`() = runTest {
+        val site = SiteWithoutLists(files = 2)
+        assertEquals(listOf(200, 200), site.openAll())
+        assertEquals(0, site.blossomListFetches)
+    }
+
+    @Test
+    fun `a file is found on the author's server if those in the manifest are unreachable`() = runTest {
+        val deps = SiteWithoutLists(files = 1).deps.copy(
+            fetchBlossomList = { _, _ -> buildBlossomListEvent(pubkey, listOf("https://other.example")) },
+            fetchBlob = { _, servers ->
+                if (servers == listOf("https://other.example")) BlobFetchResult("x".toByteArray(), null)
+                else throw BlobServersUnreachableException(IOException())
+            },
+        )
+        assertEquals(200, resolveSiteResource(npubFor(pubkey), "/1.html", deps).status)
+    }
+
+    @Test
+    fun `the network is only blamed if no server answered`() = runTest {
+        suspend fun messageFor(vararg answers: Boolean): String {
+            val remaining = answers.toMutableList()
+            val deps = SiteWithoutLists(files = 1).deps.copy(
+                fetchBlossomList = { _, _ -> buildBlossomListEvent(pubkey, listOf("https://other.example")) },
+                fetchBlob = { _, _ -> if (remaining.removeAt(0)) null else throw BlobServersUnreachableException(IOException()) },
+            )
+            return try {
+                resolveSiteResource(npubFor(pubkey), "/1.html", deps)
+                "found"
+            } catch (e: GatewayError) {
+                assertEquals(502, e.status)
+                e.message!!
+            }
+        }
+        assertTrue(messageFor(false, false).contains("offline"))
+        for (answers in listOf(booleanArrayOf(true, false), booleanArrayOf(false, true), booleanArrayOf(true, true))) {
+            assertFalse(messageFor(*answers).contains("offline"))
+        }
     }
 
     // ── 14. Empty manifest paths → 404 ────────────────────────────────────
@@ -648,12 +874,12 @@ class GatewayTest {
         val gets = mutableListOf<String>()
         val sets = mutableListOf<String>()
 
-        override suspend fun get(sha256: String): CachedBlob? {
+        override suspend fun get(author: String, sha256: String): CachedBlob? {
             gets.add(sha256)
             return store[sha256]
         }
 
-        override suspend fun set(sha256: String, body: ByteArray, contentType: String) {
+        override suspend fun set(author: String, sha256: String, body: ByteArray, contentType: String) {
             sets.add(sha256)
             store[sha256] = CachedBlob(body, contentType)
         }
@@ -668,6 +894,7 @@ class GatewayTest {
     private fun buildRelayListEvent(
         pubkey: String,
         relayMarkers: List<Pair<String, String?>>,
+        createdAt: Long = 1_700_000_000L,
     ): AdvertisedRelayListEvent {
         val tags: Array<Array<String>> = relayMarkers.map { (url, marker) ->
             if (marker != null) arrayOf("r", url, marker) else arrayOf("r", url)
@@ -675,7 +902,7 @@ class GatewayTest {
         return AdvertisedRelayListEvent(
             id = "0".repeat(64),
             pubKey = pubkey,
-            createdAt = 1_700_000_000L,
+            createdAt = createdAt,
             tags = tags,
             content = "",
             sig = "0".repeat(128),

@@ -17,17 +17,6 @@
 -keep interface com.vitorpamplona.quartz.** { *; }
 -dontwarn com.vitorpamplona.quartz.**
 
-# Jackson — used by our caches
--keepattributes *Annotation*, EnclosingMethod, Signature, InnerClasses
--keep class com.fasterxml.jackson.** { *; }
--dontwarn com.fasterxml.jackson.databind.**
--dontwarn com.fasterxml.jackson.**
--keep class kotlin.Metadata { *; }
--keepclassmembers class * {
-    @com.fasterxml.jackson.annotation.JsonProperty *;
-    @com.fasterxml.jackson.annotation.JsonCreator *;
-}
-
 # OkHttp + Okio — both ship with consumer rules but be defensive
 -dontwarn okhttp3.**
 -dontwarn okio.**

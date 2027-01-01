@@ -177,7 +177,7 @@ class TimelineViewModel(
                     as BouquetApplication
                 TimelineViewModel(
                     repository = DefaultTimelineRepository(app.nostrClient),
-                    resolver = DefaultSiteResolver(app),
+                    resolver = DefaultSiteResolver(app.gatewayDeps),
                     snapshotCache = app.timelineSnapshotCache,
                 )
             }

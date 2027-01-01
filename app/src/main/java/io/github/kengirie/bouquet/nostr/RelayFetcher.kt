@@ -9,6 +9,7 @@ import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.utils.Hex
 import io.github.kengirie.bouquet.config.Defaults
+import io.github.kengirie.bouquet.core.NoRelayAnsweredException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -54,6 +55,11 @@ private class PendingRelays(
     private val asked = mutableSetOf<NormalizedRelayUrl>()
     private val retried = mutableSetOf<NormalizedRelayUrl>()
 
+    /** True once a relay has sent everything it has. */
+    @Volatile
+    var hasAnswer = false
+        private set
+
     /** Completes at the first EOSE, or with [finished]. */
     val answered = CompletableDeferred<Unit>()
 
@@ -66,6 +72,7 @@ private class PendingRelays(
     }
 
     fun onEose(relay: NormalizedRelayUrl) {
+        hasAnswer = true
         answered.complete(Unit)
         remove(setOf(relay))
     }
@@ -144,6 +151,8 @@ private suspend fun NostrClient.giveUpOnIgnored(pending: PendingRelays) {
  * [connectGraceMs] set, we give up on those that long after another relay
  * answered in full. That answer shows the network itself works; without one we
  * may just be on a slow network, so we keep waiting.
+ *
+ * Returns true if at least one relay answered in full.
  */
 private suspend fun NostrClient.query(
     relays: Set<NormalizedRelayUrl>,
@@ -151,7 +160,7 @@ private suspend fun NostrClient.query(
     timeoutMs: Long,
     connectGraceMs: Long?,
     onEvent: (Event) -> Boolean,
-) {
+): Boolean {
     val subId = "query-${UUID.randomUUID()}"
     val pending = PendingRelays(relays, connectedRelaysFlow().value)
 
@@ -197,6 +206,7 @@ private suspend fun NostrClient.query(
     } finally {
         unsubscribe(subId)
     }
+    return pending.hasAnswer
 }
 
 /**
@@ -213,16 +223,30 @@ suspend fun NostrClient.fetchOne(
     relays: Set<NormalizedRelayUrl>,
     filter: Filter,
     timeoutMs: Long = Defaults.RELAY_TIMEOUT_MS,
+): Event? = try {
+    fetchOneOrThrow(relays, filter, timeoutMs)
+} catch (_: NoRelayAnsweredException) {
+    null
+}
+
+/**
+ * Like [fetchOne], but returns `null` only if at least one relay answered that
+ * it has no such event, and throws [NoRelayAnsweredException] if none did.
+ */
+suspend fun NostrClient.fetchOneOrThrow(
+    relays: Set<NormalizedRelayUrl>,
+    filter: Filter,
+    timeoutMs: Long = Defaults.RELAY_TIMEOUT_MS,
 ): Event? {
-    if (relays.isEmpty()) return null
+    if (relays.isEmpty()) throw NoRelayAnsweredException()
 
     val found = AtomicReference<Event?>()
-    query(relays, filter, timeoutMs, connectGraceMs = null) { event ->
+    val hasAnswer = query(relays, filter, timeoutMs, connectGraceMs = null) { event ->
         // First authentic event wins; anything else is dropped and we keep
         // waiting for the other relays.
         event.isAuthenticAnswerTo(filter) && found.compareAndSet(null, event)
     }
-    return found.get()
+    return found.get() ?: if (hasAnswer) null else throw NoRelayAnsweredException()
 }
 
 /**
