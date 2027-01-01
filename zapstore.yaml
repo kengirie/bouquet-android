@@ -18,3 +18,6 @@ tags:
   - browser
 metadata_sources:
   - github
+# Only the section for the released version is published. If that section is
+# missing, the whole file is, so add one before every release.
+release_notes: ./CHANGELOG.md
