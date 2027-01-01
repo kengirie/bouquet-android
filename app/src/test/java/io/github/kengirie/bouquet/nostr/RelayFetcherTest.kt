@@ -10,17 +10,22 @@ import com.vitorpamplona.quartz.nip01Core.relay.client.NostrClient
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
+import com.vitorpamplona.quartz.nip01Core.relay.sockets.WebsocketBuilder
 import com.vitorpamplona.quartz.nip01Core.relay.sockets.okhttp.BasicOkHttpWebSocket
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
 import com.vitorpamplona.quartz.nip5aStaticWebsites.NamedSiteEvent
 import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
 import io.github.kengirie.bouquet.config.Defaults
 import io.github.kengirie.bouquet.core.SiteAddress
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -35,10 +40,18 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.Closeable
+import java.io.EOFException
+import java.io.IOException
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.measureTimedValue
+import com.vitorpamplona.quartz.nip01Core.relay.sockets.WebSocket as QuartzSocket
+import com.vitorpamplona.quartz.nip01Core.relay.sockets.WebSocketListener as QuartzListener
 
 /**
  * Checks that events a relay forged, altered or picked wrongly never get past
@@ -273,6 +286,155 @@ class RelayFetcherTest {
         assertNull(assertFasterThan(TIMEOUT_MS / 2, "silent") { client.fetchOne(setOf(silent), rootFilter, timeoutMs = 1_000) })
     }
 
+    // ── Problems we had with Quartz. Check these after every update. ──────
+
+    @Test
+    fun `a new client does not close the connections of its first query`() = runBlocking {
+        val root = rootSite(author)
+        val connections = AtomicInteger()
+        val relay = server {
+            connections.incrementAndGet()
+            webSocketResponse { ws, subId -> Thread.sleep(600); ws.answer(subId, root) }
+        }
+        val client = clientWithSockets { _, socket, _ ->
+            object : QuartzSocket by socket {
+                // Long enough for what Quartz does 200 ms after the creation.
+                override fun connect() { socket.connect(); Thread.sleep(400) }
+            }
+        }
+        assertEquals(root.id, client.fetchOne(setOf(relay), rootFilter, TIMEOUT_MS)?.id)
+        assertEquals(1, connections.get())
+    }
+
+    @Test
+    fun `a relay that Quartz may drop just as we ask it still answers`() = runBlocking {
+        val root = rootSite(author)
+        // Quartz drops relays that no query uses, one by one in this order.
+        val (first, second) = listOf(relay(root), relay { ws, subId -> Thread.sleep(300); ws.answer(subId, root) })
+            .sortedBy { it.url }
+        val firstQueryEnded = AtomicBoolean()
+        val dropping = CompletableDeferred<Unit>()
+        val asked = CountDownLatch(1)
+        val client = clientWithSockets { url, socket, _ ->
+            object : QuartzSocket by socket {
+                override fun disconnect() {
+                    socket.disconnect()
+                    // Hold Quartz here until the second query has asked the other relay.
+                    if (url == first && dropping.complete(Unit)) asked.await(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }
+
+                override fun send(msg: String) = socket.send(msg).also {
+                    if (url == second && firstQueryEnded.get() && msg.startsWith("[\"REQ")) asked.countDown()
+                }
+            }
+        }
+        assertEquals(1, client.fetchMany(setOf(first, second), rootFilter, TIMEOUT_MS).size)
+        firstQueryEnded.set(true)
+        withTimeout(TIMEOUT_MS) { dropping.await() }
+        val got = assertFasterThan(TIMEOUT_MS / 2, "dropped") { client.fetchOne(setOf(second), rootFilter, TIMEOUT_MS) }
+        assertEquals(root.id, got?.id)
+    }
+
+    @Test
+    fun `a connection that is lost without notice is opened again`() = runBlocking {
+        val root = rootSite(author)
+        // Quartz does not report such a failure. Late enough that the
+        // reconnect at the start of the query does not repair it.
+        val losing = clientWithFaultyFirstSocket { _, out ->
+            thread { Thread.sleep(400); out.onFailure(IOException("Socket closed"), null, null) }
+            true
+        }
+        // Quartz keeps its retry delay, so this takes longer than the others.
+        val got = assertFasterThan(TIMEOUT_MS * 3 / 4, "lost") { losing.fetchOne(setOf(relay(root)), rootFilter, TIMEOUT_MS) }
+        assertEquals(root.id, got?.id)
+    }
+
+    @Test
+    fun `a reused connection that is gone before we ask is opened again`() = runBlocking {
+        val root = rootSite(author)
+        val sockets = AtomicInteger()
+        val client = clientWithSockets { _, socket, out ->
+            if (sockets.incrementAndGet() > 1) return@clientWithSockets socket
+            val reqs = AtomicInteger()
+            object : QuartzSocket by socket {
+                override fun send(msg: String): Boolean {
+                    if (!msg.startsWith("[\"REQ") || reqs.incrementAndGet() == 1) return socket.send(msg)
+                    thread { out.onFailure(EOFException(), null, null) }
+                    return false
+                }
+            }
+        }
+        val relay = relay(root)
+        for (query in 1..2) {
+            assertEquals("query $query", root.id, client.fetchOne(setOf(relay), rootFilter, TIMEOUT_MS)?.id)
+        }
+        assertEquals(2, sockets.get())
+    }
+
+    @Test
+    fun `a relay that rejects us is contacted at most twice per query`() = runBlocking {
+        val connections = AtomicInteger()
+        val rejecting = server { connections.incrementAndGet(); MockResponse.Builder().code(503).build() }
+        val silent = relay { _, _ -> }
+        repeat(3) { client.fetchOne(setOf(rejecting, silent), rootFilter, timeoutMs = 2_000) }
+        // By Quartz itself and by our reconnectNow.
+        assertTrue("${connections.get()} connections", connections.get() <= 6)
+    }
+
+    @Test
+    fun `nothing is left open after a query that timed out or was cancelled`() = runBlocking {
+        val silent = relay { _, _ -> }
+        client.fetchOne(setOf(silent), rootFilter, timeoutMs = 600)
+        withTimeoutOrNull(600) { client.fetchOne(setOf(silent), rootFilter, TIMEOUT_MS) }
+        delay(1_000)
+        assertEquals(emptyMap<String, List<Filter>>(), client.activeRequests(silent))
+        assertEquals(emptySet<NormalizedRelayUrl>(), client.connectedRelaysFlow().value)
+    }
+
+    @Test
+    fun `a relay that closes the connection politely is asked again`() = runBlocking {
+        val root = rootSite(author)
+        val reqs = AtomicInteger()
+        val closing = relay { ws, subId ->
+            if (reqs.incrementAndGet() == 1) {
+                // After the reconnect at the start of the query, so Quartz has to notice.
+                thread { Thread.sleep(400); ws.close(1000, "restarting") }
+            } else {
+                ws.answer(subId, root)
+            }
+        }
+        val got = assertFasterThan(TIMEOUT_MS * 3 / 4, "closed") { client.fetchOne(setOf(closing), rootFilter, TIMEOUT_MS) }
+        assertEquals(root.id, got?.id)
+    }
+
+    @Test
+    fun `a relay that Quartz no longer asks does not hold up later queries`() = runBlocking {
+        // Quartz remembers such answers and stays silent from then on.
+        val refusals = listOf(
+            """["CLOSED","%s","blocked: kind not allowed: ${RootSiteEvent.KIND}"]""",
+            """["CLOSED","%s","blocked: queries not allowed"]""",
+            """["CLOSED","%s","error: search filter is required"]""",
+            """["CLOSED","%s","rate-limited: slow down","60000"]""",
+        )
+        for (refusal in refusals) {
+            val refusing = relay { ws, subId -> ws.send(refusal.format(subId)) }
+            for (query in 1..4) {
+                assertNull(assertFasterThan(TIMEOUT_MS / 2, "$refusal, query $query") {
+                    client.fetchOne(setOf(refusing, relay()), rootFilter, TIMEOUT_MS)
+                })
+            }
+        }
+    }
+
+    @Test
+    fun `a message that cannot be parsed does not stop the relay`() = runBlocking {
+        val root = rootSite(author)
+        for (broken in listOf("""["COUNT","%s"]""", """["EVENT","%s"]""", "[", "")) {
+            val relay = relay { ws, subId -> ws.send(broken.format(subId)); ws.answer(subId, root) }
+            assertEquals(broken, root.id, client.fetchOne(setOf(relay), rootFilter, TIMEOUT_MS)?.id)
+        }
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────
 
     private val pathTag = arrayOf("path", "/index.html", "a".repeat(64))
@@ -291,6 +453,28 @@ class RelayFetcherTest {
     ) = Event(id, pubKey, createdAt, kind, tags, content, sig)
 
     private fun Event.withRecomputedId() = copy(id = EventHasher.hashId(pubKey, createdAt, kind, tags, content))
+
+    /** A client whose first socket, and only that, handles the REQ with [onReq]. */
+    private fun clientWithFaultyFirstSocket(onReq: (String, QuartzListener) -> Boolean): NostrClient {
+        val sockets = AtomicInteger()
+        val requests = AtomicInteger()
+        return clientWithSockets { _, socket, out ->
+            if (sockets.incrementAndGet() > 1) return@clientWithSockets socket
+            object : QuartzSocket by socket {
+                override fun send(msg: String) =
+                    if (requests.incrementAndGet() == 1) onReq(msg, out) else socket.send(msg)
+            }
+        }
+    }
+
+    /** A client that puts [wrap] around each of its real sockets. */
+    private fun clientWithSockets(wrap: (NormalizedRelayUrl, QuartzSocket, QuartzListener) -> QuartzSocket): NostrClient {
+        val real = BasicOkHttpWebSocket.Builder { _ -> http }
+        val builder = object : WebsocketBuilder {
+            override fun build(url: NormalizedRelayUrl, out: QuartzListener) = wrap(url, real.build(url, out), out)
+        }
+        return NostrClient(builder, scope)
+    }
 
     private suspend fun <T> assertFasterThan(limitMs: Long, message: String, block: suspend () -> T): T {
         val (value, took) = measureTimedValue { block() }
@@ -311,17 +495,19 @@ class RelayFetcherTest {
     }
 
     /** A relay that handles every REQ with [onReq], given the subscription id. */
-    private fun relay(connectDelayMs: Long = 0, onReq: (WebSocket, String) -> Unit): NormalizedRelayUrl {
+    private fun relay(connectDelayMs: Long = 0, onReq: (WebSocket, String) -> Unit) = server {
+        Thread.sleep(connectDelayMs)
+        webSocketResponse(onReq)
+    }
+
+    private fun webSocketResponse(onReq: (WebSocket, String) -> Unit): MockResponse {
         val listener = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val subId = Regex("""^\["REQ","([^"]+)"""").find(text)?.groupValues?.get(1) ?: return
                 onReq(webSocket, subId)
             }
         }
-        return server {
-            Thread.sleep(connectDelayMs)
-            MockResponse.Builder().webSocketUpgrade(listener).build()
-        }
+        return MockResponse.Builder().webSocketUpgrade(listener).build()
     }
 
     /** A server that turns WebSocket connections down. */

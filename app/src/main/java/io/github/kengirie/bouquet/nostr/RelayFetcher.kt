@@ -10,6 +10,8 @@ import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.utils.Hex
 import io.github.kengirie.bouquet.config.Defaults
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -23,8 +25,8 @@ import java.util.concurrent.atomic.AtomicReference
  * the per-blob SHA-256 check too, because the expected hashes come from the
  * manifest itself.
  *
- * Quartz's own `verify()` is avoided because it logs the full event JSON when
- * a field is malformed, and here a relay controls that JSON.
+ * Quartz's own `verify()` is avoided because it logs malformed events, and here
+ * a relay decides how many there are.
  */
 internal fun Event.isAuthenticAnswerTo(filter: Filter): Boolean =
     filter.match(this) && try {
@@ -39,8 +41,13 @@ internal fun Event.isAuthenticAnswerTo(filter: Filter): Boolean =
 /**
  * Keeps track of which [relays] may still answer one subscription, so that a
  * query can end as soon as none is left. Called from several relay threads.
+ *
+ * @param connected the relays that were connected before we subscribed
  */
-private class PendingRelays(relays: Set<NormalizedRelayUrl>) {
+private class PendingRelays(
+    relays: Set<NormalizedRelayUrl>,
+    private val connected: Set<NormalizedRelayUrl>,
+) {
     private val pending = relays.toMutableSet()
 
     /** Relays that were connected and got our REQ. */
@@ -65,13 +72,20 @@ private class PendingRelays(relays: Set<NormalizedRelayUrl>) {
 
     fun onFailed(relay: NormalizedRelayUrl) = remove(setOf(relay))
 
-    /** True, once per relay, if [relay] failed after it had taken our REQ. */
+    /** True, once per relay, if it was a working connection to [relay] that failed. */
     @Synchronized
-    fun shouldRetry(relay: NormalizedRelayUrl): Boolean =
-        relay in pending && asked.remove(relay) && retried.add(relay)
+    fun shouldRetry(relay: NormalizedRelayUrl): Boolean {
+        val worked = asked.remove(relay) || relay in connected
+        return worked && relay in pending && retried.add(relay)
+    }
 
+    /** The relays we still wait for that have not got our REQ yet. */
     @Synchronized
-    fun dropUnreachable() = remove(pending - asked)
+    fun notAsked(): Set<NormalizedRelayUrl> = pending - asked
+
+    /** Stops waiting for those of [relays] that still have not got our REQ. */
+    @Synchronized
+    fun giveUpOn(relays: Set<NormalizedRelayUrl>) = remove(relays - asked)
 
     @Synchronized
     private fun remove(relays: Set<NormalizedRelayUrl>) {
@@ -87,21 +101,44 @@ private class PendingRelays(relays: Set<NormalizedRelayUrl>) {
 
 /**
  * Reconnects the relays that are not connected. After a failure Quartz stops
- * trying a relay for up to a day, without telling later subscriptions. This
- * makes it try again, so that they get an answer or their own onCannotConnect.
+ * trying a relay for several minutes, without telling later subscriptions.
+ * This makes it try again, so that they get an answer or their own
+ * onCannotConnect.
  */
 private fun NostrClient.reconnectNow() = reconnect(onlyIfChanged = true, ignoreRetryDelays = true)
+
+/** Longer than the 300 ms in which Quartz brings its pool of relays up to date. */
+private const val IGNORED_CHECK_MS = 400L
+
+/**
+ * Keeps giving up on relays that Quartz will not ask. It remembers relays that
+ * refused similar requests and sends them nothing, and makes those that told us
+ * to slow down wait, both without telling the subscription. Such a relay is
+ * connected but does not get our REQ, or Quartz removes it from its pool. Both
+ * can be true of any relay for a moment, so it has to be seen twice in a row.
+ */
+private suspend fun NostrClient.giveUpOnIgnored(pending: PendingRelays) {
+    var before = emptySet<NormalizedRelayUrl>()
+    while (true) {
+        delay(IGNORED_CHECK_MS)
+        val connected = connectedRelaysFlow().value
+        val inPool = availableRelaysFlow().value
+        val ignored = pending.notAsked().filterTo(mutableSetOf()) { it in connected || it !in inPool }
+        pending.giveUpOn(ignored intersect before)
+        before = ignored
+    }
+}
 
 /**
  * Subscribes to [filter] on every relay and hands each event to [onEvent]
  * until it returns true, no relay can still answer, or [timeoutMs] elapses.
  * [onEvent] may be called from several threads at once.
  *
- * A relay is done when it sends EOSE or CLOSED, or when its connection fails.
- * (Not when it only sends a WebSocket close frame: Quartz ignores those.)
- * If the connection fails after the relay took our REQ, it gets one more try:
- * the connection may have been a stale one from an earlier query, and events
- * that arrived just before the failure may not have reached [onEvent] yet.
+ * A relay is done when it sends EOSE or CLOSED, when its connection fails, or
+ * when Quartz will not ask it, see [giveUpOnIgnored]. (Not when it ends the
+ * connection with a WebSocket close frame: then Quartz connects and asks again
+ * by itself.) A relay whose connection worked before it failed gets one more
+ * try: the connection may have been a stale one from an earlier query.
  *
  * One that just never finishes connecting gives no such sign. With
  * [connectGraceMs] set, we give up on those that long after another relay
@@ -116,13 +153,13 @@ private suspend fun NostrClient.query(
     onEvent: (Event) -> Boolean,
 ) {
     val subId = "query-${UUID.randomUUID()}"
-    val pending = PendingRelays(relays)
+    val pending = PendingRelays(relays, connectedRelaysFlow().value)
 
     val listener = object : SubscriptionListener {
         override fun onSubscriptionStarted(relay: String, forFilters: List<Filter>) =
             pending.onAsked(relay)
 
-        override fun onEvent(
+        override suspend fun onEvent(
             event: Event,
             isLive: Boolean,
             relay: NormalizedRelayUrl,
@@ -148,12 +185,14 @@ private suspend fun NostrClient.query(
         reconnectNow()
 
         withTimeoutOrNull(timeoutMs) {
+            val watching = launch { giveUpOnIgnored(pending) }
             if (connectGraceMs != null) {
                 pending.answered.await()
                 withTimeoutOrNull(connectGraceMs) { pending.finished.await() }
-                    ?: pending.dropUnreachable()
+                    ?: pending.giveUpOn(pending.notAsked())
             }
             pending.finished.await()
+            watching.cancel()
         }
     } finally {
         unsubscribe(subId)

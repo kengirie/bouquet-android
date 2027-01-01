@@ -35,7 +35,7 @@ import java.util.concurrent.ConcurrentHashMap
  *   return them as a network-failure fallback.
  *
  * Events are stored as embedded JSON strings inside the outer container so
- * the container serialization is decoupled from Quartz's Jackson setup.
+ * the container does not depend on how Quartz writes JSON.
  * `Event.fromJson` routes back to the typed subclass via Quartz's
  * `EventFactory`, so a `RootSiteEvent` written with [set] reads back as a
  * `RootSiteEvent` (verified in [JsonEventCacheTest]).
@@ -227,7 +227,7 @@ class JsonEventCache(
         // We delegate to Jackson for correct string escaping, but build the
         // tree manually so we never round-trip the embedded event JSON
         // through Jackson's `JsonNode` (the embedded JSON was produced by
-        // Quartz's customized mapper and must be preserved verbatim).
+        // Quartz and must be preserved verbatim).
         val mapper = MAPPER
         val root = mapper.createObjectNode()
         root.put("version", FILE_FORMAT_VERSION)
