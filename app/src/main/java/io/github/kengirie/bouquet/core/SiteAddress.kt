@@ -17,6 +17,16 @@ import com.vitorpamplona.quartz.nip19Bech32.entities.NPub
 sealed class SiteAddress {
     abstract val pubkey: String
 
+    /**
+     * The site's NIP-5A subdomain label: `npub1…` or `<pubkeyB36><dTag>`.
+     * Every site has exactly one, and no two sites share one.
+     */
+    val label: String
+        get() = when (this) {
+            is Root -> NPub.create(pubkey)
+            is Named -> encodePubkeyB36(pubkey)!! + identifier
+        }
+
     /** `npub` → fetch the user's root site manifest (kind 15128). */
     data class Root(override val pubkey: String) : SiteAddress()
 

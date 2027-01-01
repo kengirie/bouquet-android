@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -21,9 +22,9 @@ import io.github.kengirie.bouquet.BouquetApplication
  * sessions still open.
  *
  * The WebView is configured to refuse `file://` and `content://` access,
- * disable file-URL same-origin escapes, and block mixed content. Any
- * cross-origin navigation (e.g. an outbound link) is handed to the OS via
- * an `ACTION_VIEW` intent rather than loaded inside the gateway origin.
+ * disable file-URL same-origin escapes, and block mixed content. Outbound
+ * links are handed to the OS via an `ACTION_VIEW` intent rather than loaded
+ * here. Android does not report POST navigations, so those stay here.
  */
 class ViewerActivity : ComponentActivity() {
     private var sessionId: String? = null
@@ -84,7 +85,9 @@ class ViewerActivity : ComponentActivity() {
                 }
             }
 
-            loadUrl("http://127.0.0.1:${viewerSession.port}/")
+            // Only now that a WebView exists are these the cookies it uses.
+            removeSharedCookiesOnce()
+            loadUrl(viewerSession.url)
         }
 
         webView = view
@@ -110,8 +113,25 @@ class ViewerActivity : ComponentActivity() {
         webView = null
     }
 
+    /**
+     * Up to version 0.3.1 all sites were opened on 127.0.0.1 and shared their
+     * cookies. Nothing uses those any more, but a site from that time can
+     * still read them through a service worker it left behind.
+     */
+    private fun removeSharedCookiesOnce() {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_REMOVED_SHARED_COOKIES, false)) return
+        val cookies = CookieManager.getInstance()
+        cookies.removeAllCookies {
+            cookies.flush()
+            prefs.edit().putBoolean(KEY_REMOVED_SHARED_COOKIES, true).apply()
+        }
+    }
+
     companion object {
         const val EXTRA_ADDRESS_SEGMENT = "address_segment"
+        private const val PREFS_NAME = "viewer"
+        private const val KEY_REMOVED_SHARED_COOKIES = "removed_shared_cookies"
 
         fun newIntent(context: Context, addressSegment: String): Intent =
             Intent(context, ViewerActivity::class.java).apply {

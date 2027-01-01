@@ -88,6 +88,22 @@ class SiteAddressTest {
         assertTrue("expected Failure, got $outcome", outcome is SiteAddress.ParseOutcome.Failure)
     }
 
+    // ── Label ─────────────────────────────────────────────────────────────
+
+    @Test
+    fun `label is the canonical NIP-5A label`() {
+        assertEquals(NPub.create(pubkeyHex), SiteAddress.Root(pubkeyHex).label)
+        assertEquals(pubkeyB36 + "blog", SiteAddress.Named(pubkeyHex, "blog").label)
+        // A DNS label has at most 63 characters.
+        assertEquals(63, SiteAddress.Root(pubkeyHex).label.length)
+    }
+
+    @Test
+    fun `a named site cannot have the label of a root site`() {
+        // Base36 pubkeys start with 0-6, because 2^256 is below 7 * 36^49.
+        assertEquals('6', SiteAddress.Named("f".repeat(64), "blog").label.first())
+    }
+
     // ── Bech32 still works ────────────────────────────────────────────────
 
     @Test
