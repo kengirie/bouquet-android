@@ -120,12 +120,18 @@ JDK 21 が必要です（Android Studio 同梱の JBR / Homebrew の `openjdk@21
 
 ## リリース手順（メンテナ向け）
 
-`v*` タグを push すると GitHub Actions が APK をビルドし、リリース用 keystore で署名して Releases ページに添付します。
+1. `app/build.gradle.kts` の `versionCode` と `versionName` を上げます。
+2. `CHANGELOG.md` に新しいバージョンの `## [x.y.z]` セクションを追加します。これが Zapstore のリリースノートになります。
+3. `main` に反映してビルドが成功したら、`v` + `versionName` のタグを push します。
 
 ```bash
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+GitHub Actions が APK をビルドして署名し、Releases ページと Zapstore に公開します。署名、タグ、`versionCode`、リリースノート、Zapstore の設定のどれかに問題があれば、`scripts/check-release.sh` が公開前に止めます。その場合は `main` で問題を直し、タグを削除してから push し直します。
+
+公開済みのバージョンのタグは付け替えず、バージョンを上げてください。
 
 ## Acknowledgements
 

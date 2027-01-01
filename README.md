@@ -120,12 +120,18 @@ Build a release APK locally (falls back to debug signing if no release keystore 
 
 ## Releasing (for maintainers)
 
-When a `v*` tag is pushed, GitHub Actions builds the APK, signs it with the release keystore, and attaches it to the Releases page.
+1. Raise `versionCode` and `versionName` in `app/build.gradle.kts`.
+2. Add a `## [x.y.z]` section for the new version to `CHANGELOG.md`. It becomes the release notes on Zapstore.
+3. Once this is on `main` and its build has passed, push the tag `v` + `versionName`:
 
 ```bash
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+GitHub Actions then builds and signs the APK and publishes it to the Releases page and Zapstore. `scripts/check-release.sh` stops the release before anything is published if the signature, tag, `versionCode`, release notes or Zapstore settings are wrong. In that case, fix the problem on `main`, delete the tag and push it again.
+
+Never move a tag whose version is already published. Raise the version instead.
 
 ## Acknowledgements
 
