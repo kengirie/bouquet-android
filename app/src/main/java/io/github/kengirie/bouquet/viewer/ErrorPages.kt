@@ -7,13 +7,12 @@ package io.github.kengirie.bouquet.viewer
  *
  * All user-influenced strings ([detail], [path], [statusText]) are HTML
  * escaped before reaching the page. Only system fonts are referenced —
- * the page is served from `127.0.0.1:<ephemeral>` and the WebView has no
- * outbound network for remote stylesheets / fonts (and we wouldn't want
- * to call out anyway, for privacy and offline behavior).
+ * the pages must also work offline, and must not contact anyone.
  */
 
 internal fun hintForStatus(status: Int): String = when (status) {
     400 -> "The address you used is invalid."
+    403 -> "Open the site again from Bouquet."
     404 -> "The site or the requested path doesn't exist on Nostr."
     405 -> "That HTTP method is not allowed on the viewer. Only GET and HEAD are supported."
     500 -> "Something went wrong inside the gateway."

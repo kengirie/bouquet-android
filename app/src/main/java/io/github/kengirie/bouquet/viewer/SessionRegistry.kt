@@ -1,10 +1,15 @@
 package io.github.kengirie.bouquet.viewer
 
 import fi.iki.elonen.NanoHTTPD
+import fi.iki.elonen.NanoHTTPD.IHTTPSession
+import fi.iki.elonen.NanoHTTPD.Method
+import fi.iki.elonen.NanoHTTPD.Response
+import fi.iki.elonen.NanoHTTPD.newFixedLengthResponse
 import io.github.kengirie.bouquet.config.Defaults
 import io.github.kengirie.bouquet.core.GatewayDeps
 import io.github.kengirie.bouquet.core.GatewayError
 import io.github.kengirie.bouquet.core.ResolvedSiteResource
+import io.github.kengirie.bouquet.core.SiteAddress
 import io.github.kengirie.bouquet.core.resolveSiteResource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,22 +17,42 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
+private const val MAX_PORT_ATTEMPTS = 10
+
 /**
- * Identity of a single viewer session: a NanoHTTPD listener bound to
- * `127.0.0.1:<port>` that resolves every request through the gateway for
- * the supplied [addressSegment].
+ * Identity of a single viewer session: an HTTP server on [port] of the
+ * loopback addresses that resolves every request through the gateway for
+ * the supplied [addressSegment]. It only answers requests for [host].
  */
 data class ViewerSession(
     val id: String,
     val addressSegment: String,
+    val host: String,
     val port: Int,
-)
+) {
+    val url: String get() = "http://$host:$port/"
+}
+
+/**
+ * The host name a site is opened under. Every site needs its own, because
+ * browsers share cookies between all ports of a host. They resolve
+ * `*.localhost` to the device itself, without asking a DNS server.
+ */
+private fun hostFor(addressSegment: String): String {
+    val outcome = SiteAddress.parse(addressSegment)
+    // Without a valid address there is no site, only an error page.
+    val label = (outcome as? SiteAddress.ParseOutcome.Success)?.address?.label ?: "invalid"
+    return "$label.localhost"
+}
 
 /**
  * Per-session loopback HTTP gateway. Direct port of desktop
@@ -48,6 +73,7 @@ class SessionRegistry(
     private val clock: () -> Long = System::currentTimeMillis,
     private val idleTimeoutMs: Long = Defaults.BROWSER_SESSION_IDLE_TIMEOUT_MS,
     sweepIntervalMs: Long = Defaults.BROWSER_SESSION_SWEEP_INTERVAL_MS,
+    private val pickPort: () -> Int = { 0 },
 ) {
     private val sessions = ConcurrentHashMap<String, SessionEntry>()
 
@@ -79,11 +105,10 @@ class SessionRegistry(
 
     fun createSession(addressSegment: String, idleTimeout: Boolean = false): ViewerSession {
         val id = UUID.randomUUID().toString()
-        val server = SessionServer(addressSegment, deps, clock)
-        // Port 0 → OS picks; `listeningPort` reads back the assigned value
-        // after start() returns successfully.
-        server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
-        val session = ViewerSession(id, addressSegment, server.listeningPort)
+        val host = hostFor(addressSegment)
+        val server = SessionServer(addressSegment, host, deps, clock)
+        server.start(pickPort)
+        val session = ViewerSession(id, addressSegment, host, server.port)
         sessions[id] = SessionEntry(server, idleTimeout)
         publishBrowserSessionCount()
         return session
@@ -141,22 +166,86 @@ class SessionRegistry(
 }
 
 /**
- * NanoHTTPD listener for a single [addressSegment]. Bridges the synchronous
+ * HTTP server for a single [addressSegment]. Bridges the synchronous
  * `serve()` interface to the suspending [resolveSiteResource] via
  * `runBlocking(Dispatchers.IO) { ... }` (NanoHTTPD's default async runner
  * already spawns a thread per request, so blocking here is fine).
  */
 private class SessionServer(
     private val addressSegment: String,
+    private val host: String,
     private val deps: GatewayDeps,
     private val clock: () -> Long,
-) : NanoHTTPD("127.0.0.1", 0) {
+) {
+    private var listeners = emptyList<Listener>()
+
+    @Volatile
+    var port: Int = -1
+        private set
 
     @Volatile
     var lastRequestAtMs: Long = clock()
         private set
 
-    override fun serve(session: IHTTPSession): Response {
+    /**
+     * Listens on the same port of both loopback addresses. Browsers try `::1`
+     * before `127.0.0.1` when they open `*.localhost`, so if Bouquet left the
+     * port free there, another app could take it and pose as the site.
+     *
+     * [pickPort] returns 0 to let the OS choose.
+     */
+    fun start(pickPort: () -> Int) {
+        repeat(MAX_PORT_ATTEMPTS) {
+            val ipv6 = listen("::1", pickPort())
+            // Without IPv6 no other app can listen there either.
+            if (ipv6 == null && hasIpv6Loopback()) return@repeat
+            val ipv4 = listen("127.0.0.1", ipv6?.listeningPort ?: 0)
+            if (ipv4 != null) {
+                port = ipv4.listeningPort
+                listeners = listOfNotNull(ipv6, ipv4)
+                return
+            }
+            ipv6?.stop()
+        }
+        throw IOException("No port is free on both loopback addresses.")
+    }
+
+    fun stop() = listeners.forEach { it.stop() }
+
+    private fun listen(address: String, port: Int): Listener? {
+        val listener = Listener(address, port)
+        return try {
+            listener.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+            listener
+        } catch (_: IOException) {
+            listener.stop()
+            null
+        }
+    }
+
+    private fun hasIpv6Loopback(): Boolean = try {
+        NetworkInterface.getByInetAddress(InetAddress.getByName("::1")) != null
+    } catch (_: IOException) {
+        false
+    }
+
+    private inner class Listener(address: String, port: Int) : NanoHTTPD(address, port) {
+        override fun serve(session: IHTTPSession): Response = this@SessionServer.serve(session)
+    }
+
+    private fun serve(session: IHTTPSession): Response {
+        // Otherwise a site could open its own pages under another site's host
+        // name, by using its own port, and read that site's cookies.
+        if (!session.headers["host"].equals("$host:$port", ignoreCase = true)) {
+            val html = renderErrorHtml(
+                status = 403,
+                statusText = "Forbidden",
+                detail = "This address does not belong to the site that is open here.",
+                hint = hintForStatus(403),
+            )
+            return errorResponse(Response.Status.FORBIDDEN, html)
+        }
+
         lastRequestAtMs = clock()
         val method = session.method
         val path = session.uri.ifEmpty { "/" }
@@ -239,6 +328,9 @@ private class SessionServer(
             bytes.size.toLong(),
         )
         response.addHeader("Cache-Control", "no-store")
+        // Nothing has read the request's body, and NanoHTTPD would take it for
+        // the next request on this connection, with a Host of its own.
+        response.closeConnection(true)
         return response
     }
 }

@@ -81,9 +81,8 @@ private fun openInBrowser(context: Context, addressSegment: String) {
     val registry = (context.applicationContext as BouquetApplication).sessionRegistry
     val session = registry.createSession(addressSegment, idleTimeout = true)
     BrowserSessionService.start(context)
-    val url = "http://127.0.0.1:${session.port}/"
     try {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(session.url)))
     } catch (_: ActivityNotFoundException) {
         // No browser installed: drop the session, which also stops the service.
         registry.closeSession(session.id)
