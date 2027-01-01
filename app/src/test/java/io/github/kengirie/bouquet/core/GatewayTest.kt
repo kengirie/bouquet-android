@@ -337,29 +337,35 @@ class GatewayTest {
         assertEquals("text/html; charset=utf-8", result.contentType)
     }
 
-    // ── 9. Specific blossom content type wins ─────────────────────────────
+    // ── 9. Wrong blossom content types are corrected ──────────────────────
 
     @Test
-    fun `specific blossom content type is preferred over mime map`() = runTest {
-        val pngBytes = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte())
+    fun `wrong content type from blossom or the cache is corrected by extension`() = runTest {
+        val body = "body { color: red }".toByteArray()
         val manifest = buildRootSiteEvent(
             pubkey,
-            paths = listOf("/logo.png" to sha256Index),
+            paths = listOf("/style.css" to sha256Index, "/style.txt" to sha256Index, "/LICENSE" to sha256Index),
             servers = listOf("https://server.example"),
         )
-
+        val blobCache = FakeBlobCache()
         val deps = GatewayDeps(
             eventCache = FakeEventCache(),
-            blobCache = FakeBlobCache(),
+            blobCache = blobCache,
             fetchRelayList = { _, _ -> null },
             fetchManifest = { _, _ -> manifest },
             fetchBlossomList = { _, _ -> null },
-            fetchBlob = { _, _ -> BlobFetchResult(pngBytes, "image/png") },
+            fetchBlob = { _, _ -> BlobFetchResult(body, "text/x-asm") },
         )
+        suspend fun typeOf(path: String) = resolveSiteResource(npubFor(pubkey), path, deps).contentType
 
-        val result = resolveSiteResource(npubFor(pubkey), "/logo.png", deps)
+        assertEquals("text/css; charset=utf-8", typeOf("/style.css"))
+        // From here on the blob comes from the cache.
+        assertEquals("text/css; charset=utf-8", typeOf("/style.css"))
+        assertEquals("same bytes, other extension", "text/plain; charset=utf-8", typeOf("/style.txt"))
 
-        assertEquals("image/png", result.contentType)
+        blobCache.store[sha256Index] = CachedBlob(body, "text/x-asm")
+        assertEquals("cached by an older version", "text/css; charset=utf-8", typeOf("/style.css"))
+        assertEquals("unknown extension", "text/x-asm", typeOf("/LICENSE"))
     }
 
     // ── 10. Stale event cache fallback ────────────────────────────────────

@@ -35,24 +35,25 @@ private val MIME_MAP: Map<String, String> = mapOf(
 )
 
 /**
- * Determine the Content-Type for a manifest entry, mirroring
- * `getContentType` from `bouquet-desktop/src/core/mime.ts`.
+ * Determine the Content-Type for the manifest entry at [path].
  *
- * Precedence:
- *  1. A non-null, non-`application/octet-stream` Blossom hint wins.
- *  2. Otherwise, look up the path's extension in [MIME_MAP].
- *  3. Otherwise, fall back to the Blossom hint (which may be
- *     `application/octet-stream`) or `application/octet-stream`.
+ * A known extension decides, and [blossomContentType] is used for the rest.
+ * NIP-5A says to forward the Blossom header, but servers often send just
+ * `text/plain` for HTML, CSS and JavaScript, which breaks the site. The path is
+ * also signed by the site's author, while the header is not. nsite-gateway, by
+ * the author of NIP-5A, prefers the extension too.
+ *
+ * If the header names the same type as the extension, it is forwarded as is,
+ * to keep its charset.
  */
 fun getContentType(path: String, blossomContentType: String?): String {
-    if (blossomContentType != null && blossomContentType != "application/octet-stream") {
-        return blossomContentType
+    val fromExtension = MIME_MAP["." + path.substringAfterLast('.', "").lowercase()]
+    return when {
+        fromExtension == null -> blossomContentType ?: "application/octet-stream"
+        blossomContentType != null && mediaType(blossomContentType) == mediaType(fromExtension) -> blossomContentType
+        else -> fromExtension
     }
-    val dotIndex = path.lastIndexOf('.')
-    if (dotIndex != -1) {
-        val ext = path.substring(dotIndex).lowercase()
-        val mapped = MIME_MAP[ext]
-        if (mapped != null) return mapped
-    }
-    return blossomContentType ?: "application/octet-stream"
 }
+
+/** The type without parameters such as the charset. */
+private fun mediaType(contentType: String) = contentType.substringBefore(';').trim().lowercase()

@@ -48,9 +48,8 @@ class ResolvedSiteResource(
 }
 
 /**
- * Cache entry for a Blossom blob: the bytes plus the Content-Type that
- * was determined at resolution time (so we don't re-run [getContentType]
- * on every cache hit).
+ * Cache entry for a Blossom blob: the bytes plus the Content-Type they were
+ * first served with. [getContentType] has the last word on every cache hit.
  */
 class CachedBlob(
     val body: ByteArray,
@@ -234,7 +233,9 @@ suspend fun resolveSiteResource(
     if (cached != null) {
         return ResolvedSiteResource(
             status = if (resolution.is404) 404 else 200,
-            contentType = cached.contentType,
+            // The same bytes may have been cached for a path with another
+            // extension, or by a version that trusted the Blossom header.
+            contentType = getContentType(resolution.resolvedPath, cached.contentType),
             body = cached.body,
             resolvedPath = resolution.resolvedPath,
             is404 = resolution.is404,
