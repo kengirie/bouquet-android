@@ -37,6 +37,9 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      - name: Test the release checks
+        run: ./scripts/check-release-test.sh
+
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest
 
@@ -66,6 +69,32 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30
 
+      - name: Install zsp (zapstore CLI)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          ZSP_VERSION: 0.4.10
+          ZSP_SHA256: a1f73e3f89935e53c0be2fb210fbe9a0da13f693a77627053a208332d8351394
+        run: |
+          curl -fsSL --retry 3 -o zsp \
+            "https://github.com/zapstore/zsp/releases/download/v${ZSP_VERSION}/zsp-${ZSP_VERSION}-linux-amd64"
+          echo "$ZSP_SHA256  zsp" | sha256sum -c -
+          chmod +x zsp
+
+      # On main this shows early that a secret, the changelog or the Zapstore
+      # settings are broken. For a tag it has to come before anything is published.
+      - name: Check the signature and the Zapstore release
+        if: github.ref == 'refs/heads/main'
+        env:
+          SIGN_WITH: ${{ secrets.ZAPSTORE_SIGN_WITH }}
+        run: ./scripts/check-release.sh app/build/outputs/apk/release/app-release.apk
+
+      - name: Check that the tag can be released
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SIGN_WITH: ${{ secrets.ZAPSTORE_SIGN_WITH }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/check-release.sh app/build/outputs/apk/release/app-release.apk "$GITHUB_REF_NAME"
+
       - name: Stage release APK with versioned name
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -79,16 +108,6 @@ jobs:
           files: bouquet-android-${{ github.ref_name }}.apk
           generate_release_notes: true
           fail_on_unmatched_files: true
-
-      - name: Install zsp (zapstore CLI)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          ZSP_VERSION: 0.4.10
-        run: |
-          curl -fsSL -o zsp \
-            "https://github.com/zapstore/zsp/releases/download/v${ZSP_VERSION}/zsp-${ZSP_VERSION}-linux-amd64"
-          chmod +x zsp
-          ./zsp --version || true
 
       - name: Publish to Zapstore
         if: startsWith(github.ref, 'refs/tags/v')
