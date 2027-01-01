@@ -13,9 +13,10 @@ import io.github.kengirie.bouquet.cache.JsonEventCache
 import io.github.kengirie.bouquet.cache.TimelineSnapshotCache
 import io.github.kengirie.bouquet.config.Defaults
 import io.github.kengirie.bouquet.core.BlobFetchResult
+import io.github.kengirie.bouquet.core.FailedLookups
 import io.github.kengirie.bouquet.core.GatewayDeps
-import io.github.kengirie.bouquet.nostr.fetchOne
 import io.github.kengirie.bouquet.nostr.fetchManifest
+import io.github.kengirie.bouquet.nostr.fetchOneOrThrow
 import io.github.kengirie.bouquet.viewer.SessionRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,7 +62,9 @@ class BouquetApplication : Application() {
     }
 
     val blobCache: FileBlobCache by lazy {
-        FileBlobCache(rootDir = File(cacheDir, "blob-cache"))
+        // Up to 0.3.1 all authors shared this folder, and it had no size limit.
+        appScope.launch { File(cacheDir, "blob-cache").deleteRecursively() }
+        FileBlobCache(rootDir = File(cacheDir, "blobs"))
     }
 
     val timelineSnapshotCache: TimelineSnapshotCache by lazy {
@@ -73,7 +76,7 @@ class BouquetApplication : Application() {
             eventCache = eventCache,
             blobCache = blobCache,
             fetchRelayList = { pubkey, relays ->
-                nostrClient.fetchOne(
+                nostrClient.fetchOneOrThrow(
                     relays,
                     Filter(
                         kinds = listOf(AdvertisedRelayListEvent.KIND),
@@ -85,7 +88,7 @@ class BouquetApplication : Application() {
                 nostrClient.fetchManifest(address, relays)
             },
             fetchBlossomList = { pubkey, relays ->
-                nostrClient.fetchOne(
+                nostrClient.fetchOneOrThrow(
                     relays,
                     Filter(
                         kinds = listOf(BlossomServersEvent.KIND),
@@ -98,6 +101,8 @@ class BouquetApplication : Application() {
                     BlobFetchResult(it.bytes, it.contentType)
                 }
             },
+            // Keeps counting while the device sleeps.
+            failedLookups = FailedLookups(now = SystemClock::elapsedRealtime),
         )
     }
 

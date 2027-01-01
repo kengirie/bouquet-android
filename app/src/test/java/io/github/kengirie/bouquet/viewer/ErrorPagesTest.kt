@@ -44,8 +44,8 @@ class ErrorPagesTest {
     }
 
     @Test
-    fun `hint for 502 mentions Blossom server`() {
-        assertContains("Could not fetch the blob from any Blossom server.", hintForStatus(502))
+    fun `hint for 502 says that the download failed`() {
+        assertContains("could not be downloaded", hintForStatus(502))
     }
 
     // ── Page rendering ───────────────────────────────────────────────────
@@ -104,14 +104,14 @@ class ErrorPagesTest {
     }
 
     @Test
-    fun `502 page contains the Blossom hint`() {
+    fun `502 page contains the hint`() {
         val html = renderErrorHtml(
             status = 502,
             statusText = "Bad Gateway",
             detail = "All Blossom servers failed.",
         )
         assertContains("502", html)
-        assertContains("Could not fetch the blob from any Blossom server.", html)
+        assertContains("could not be downloaded", html)
     }
 
     @Test

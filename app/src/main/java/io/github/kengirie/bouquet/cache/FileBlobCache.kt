@@ -1,11 +1,19 @@
 package io.github.kengirie.bouquet.cache
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import io.github.kengirie.bouquet.core.BlobCacheAdapter
 import io.github.kengirie.bouquet.core.CachedBlob
+import io.github.kengirie.bouquet.core.sha256Hex
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import java.io.File
+import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -13,103 +21,132 @@ import java.nio.file.StandardCopyOption
 /**
  * Content-addressed file-backed blob cache.
  *
- * Direct port of `bouquet-desktop/electron/storage/blob-cache.ts`.
  * Storage layout (one pair of files per blob):
- *   `<rootDir>/<sha256>`            raw binary body (exact bytes)
- *   `<rootDir>/<sha256>.meta.json`  sidecar JSON metadata
+ *   `<rootDir>/<author>/<sha256>`            raw binary body (exact bytes)
+ *   `<rootDir>/<author>/<sha256>.meta.json`  sidecar JSON metadata
  *
- * Path-traversal safety: every caller-supplied sha256 must match
+ * Path-traversal safety: every caller-supplied author and sha256 must match
  * `^[0-9a-f]{64}$` (case-insensitive). Anything else throws
  * [IllegalArgumentException].
  *
- * No TTL: blobs are immutable by sha256 so eviction is out of scope here.
+ * A blob that no longer matches its hash, for example because the device lost
+ * power while it was written, is treated as missing.
+ *
+ * No TTL: blobs are immutable by sha256. Once they take up more than
+ * [maxBytes], the ones not used for the longest time are deleted. One that would
+ * take up more than a quarter of that is not saved at all.
  * `set` is tolerant of overwrites (write-then-rename) even though in
  * production a given sha256 should only ever map to one body.
  */
 class FileBlobCache(
     private val rootDir: File,
+    private val maxBytes: Long = 200L * 1024 * 1024,
 ) : BlobCacheAdapter {
 
-    @Volatile private var initialized = false
+    private val writeLock = Mutex()
 
-    override suspend fun get(sha256: String): CachedBlob? = withContext(Dispatchers.IO) {
-        validateSha256(sha256)
+    /** Bytes of all blobs, or null until the first [set] has counted them. */
+    private var totalBytes: Long? = null
 
-        val metaFile = metaPath(sha256)
-        if (!metaFile.exists()) return@withContext null
+    override suspend fun get(author: String, sha256: String): CachedBlob? = withContext(Dispatchers.IO) {
+        val blobFile = blobPath(author, sha256)
+        val metaFile = metaPath(blobFile)
+        if (!metaFile.exists() || !blobFile.exists()) return@withContext null
 
-        val meta: BlobMeta = try {
-            val parsed = MAPPER.readTree(metaFile)
-            if (!parsed.isObject) {
-                System.err.println("[FileBlobCache] meta for $sha256 is not an object")
+        try {
+            val contentType = Json.parseToJsonElement(metaFile.readText()).jsonObject["contentType"] as? JsonPrimitive
+            if (contentType == null || !contentType.isString) {
+                System.err.println("[FileBlobCache] meta for $sha256 has no content type")
                 return@withContext null
             }
-            val ct = parsed.get("contentType")
-            val size = parsed.get("size")
-            val savedAt = parsed.get("savedAt")
-            if (ct == null || !ct.isTextual || size == null || !size.isNumber || savedAt == null || !savedAt.isNumber) {
-                System.err.println("[FileBlobCache] meta for $sha256 has wrong shape")
+            val body = blobFile.readBytes()
+            if (sha256Hex(body) != sha256.lowercase()) {
+                System.err.println("[FileBlobCache] $sha256 is damaged")
                 return@withContext null
             }
-            BlobMeta(ct.asText(), size.asLong(), savedAt.asLong())
+            blobFile.setLastModified(System.currentTimeMillis())
+            CachedBlob(body, contentType.content)
         } catch (e: Exception) {
-            System.err.println("[FileBlobCache] failed to read metadata for $sha256: ${e.message}")
-            return@withContext null
+            System.err.println("[FileBlobCache] failed to read $sha256: ${e.message}")
+            null
         }
-
-        val blobFile = blobPath(sha256)
-        if (!blobFile.exists()) return@withContext null
-
-        val body = try {
-            blobFile.readBytes()
-        } catch (e: Exception) {
-            System.err.println("[FileBlobCache] failed to read blob for $sha256: ${e.message}")
-            return@withContext null
-        }
-
-        CachedBlob(body, meta.contentType)
     }
 
-    override suspend fun set(sha256: String, body: ByteArray, contentType: String) {
-        validateSha256(sha256)
+    /** Does nothing if the files cannot be written, for example because the disk is full. */
+    override suspend fun set(author: String, sha256: String, body: ByteArray, contentType: String) {
+        val blobFile = blobPath(author, sha256)
+        if (body.size > maxBytes / 4) return
         withContext(Dispatchers.IO) {
-            ensureDir()
-
-            val blob = blobPath(sha256)
-            val blobTmp = File(rootDir, "$sha256.tmp")
-            blobTmp.writeBytes(body)
-            atomicMove(blobTmp, blob)
-
-            val meta = BlobMeta(contentType, body.size.toLong(), System.currentTimeMillis())
-            val metaFile = metaPath(sha256)
-            val metaTmp = File(rootDir, "$sha256.meta.json.tmp")
-            metaTmp.writeText(MAPPER.writeValueAsString(meta), Charsets.UTF_8)
-            atomicMove(metaTmp, metaFile)
+            try {
+                writeLock.withLock {
+                    blobFile.parentFile?.mkdirs()
+                    val replacedBytes = blobFile.length()
+                    write(blobFile, body)
+                    write(metaPath(blobFile), buildJsonObject { put("contentType", contentType) }.toString().toByteArray())
+                    countAndTrim(body.size - replacedBytes)
+                }
+            } catch (e: IOException) {
+                System.err.println("[FileBlobCache] failed to save $sha256: ${e.message}")
+            }
         }
     }
+
+    private fun countAndTrim(addedBytes: Long) {
+        if (totalBytes == null) deleteAbandonedFiles()
+        totalBytes = totalBytes?.plus(addedBytes)
+        if ((totalBytes ?: Long.MAX_VALUE) <= maxBytes) return
+
+        // Count again, because Android may have cleared the folder meanwhile.
+        val blobs = blobs()
+        var left = blobs.sumOf { it.length() }
+        totalBytes = left
+        if (left <= maxBytes) return
+
+        // Read the dates once: they may change while we sort. And make some room
+        // at once, so that not every further blob leads here.
+        for ((blob, _) in blobs.map { it to it.lastModified() }.sortedBy { it.second }) {
+            if (left <= maxBytes / 4 * 3) break
+            left -= blob.length()
+            blob.delete()
+            metaPath(blob).delete()
+        }
+        totalBytes = left
+    }
+
+    /** Deletes what is left of blobs that were being written when the app was killed. */
+    private fun deleteAbandonedFiles() {
+        val anHourAgo = System.currentTimeMillis() - 3_600_000
+        files().filter { it.name.endsWith(".tmp") && it.lastModified() < anHourAgo }.forEach { it.delete() }
+    }
+
+    private fun blobs(): List<File> = files().filter { HASH_REGEX.matches(it.name) }
+
+    private fun files(): List<File> = rootDir.listFiles().orEmpty().flatMap { it.listFiles().orEmpty().toList() }
 
     /** Test helper: true iff both the blob and its metadata sidecar exist. */
-    suspend fun has(sha256: String): Boolean = withContext(Dispatchers.IO) {
-        validateSha256(sha256)
-        blobPath(sha256).exists() && metaPath(sha256).exists()
+    suspend fun has(author: String, sha256: String): Boolean = withContext(Dispatchers.IO) {
+        val blobFile = blobPath(author, sha256)
+        blobFile.exists() && metaPath(blobFile).exists()
     }
 
-    /** Test helper: remove both files for a blob. Swallows missing files. */
-    suspend fun delete(sha256: String) {
-        validateSha256(sha256)
-        withContext(Dispatchers.IO) {
-            blobPath(sha256).delete()
-            metaPath(sha256).delete()
+    private fun blobPath(author: String, sha256: String): File {
+        require(HASH_REGEX.matches(author) && HASH_REGEX.matches(sha256)) {
+            "[FileBlobCache] expected 64 hex digits each for the author and the blob"
         }
+        return File(File(rootDir, author.lowercase()), sha256.lowercase())
     }
 
-    private fun blobPath(sha256: String) = File(rootDir, sha256)
-    private fun metaPath(sha256: String) = File(rootDir, "$sha256.meta.json")
+    private fun metaPath(blobFile: File) = File(blobFile.path + ".meta.json")
 
-    private fun ensureDir() {
-        if (initialized) return
-        rootDir.mkdirs()
-        initialized = true
+    /** Writes a file in one step, so that nobody ever reads half of it. */
+    private fun write(to: File, bytes: ByteArray) {
+        val tmp = File.createTempFile(to.name, ".tmp", to.parentFile)
+        try {
+            tmp.writeBytes(bytes)
+            atomicMove(tmp, to)
+        } finally {
+            tmp.delete()
+        }
     }
 
     private fun atomicMove(from: File, to: File) {
@@ -129,20 +166,7 @@ class FileBlobCache(
         }
     }
 
-    private fun validateSha256(sha256: String) {
-        require(SHA256_REGEX.matches(sha256)) {
-            "[FileBlobCache] invalid sha256: expected 64-char hex digest"
-        }
-    }
-
-    private data class BlobMeta(
-        val contentType: String,
-        val size: Long,
-        val savedAt: Long,
-    )
-
     companion object {
-        private val SHA256_REGEX = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
-        private val MAPPER: ObjectMapper = ObjectMapper()
+        private val HASH_REGEX = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
     }
 }

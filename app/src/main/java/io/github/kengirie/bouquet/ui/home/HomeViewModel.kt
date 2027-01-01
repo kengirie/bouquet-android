@@ -7,14 +7,12 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import io.github.kengirie.bouquet.BouquetApplication
-import io.github.kengirie.bouquet.config.Defaults
+import io.github.kengirie.bouquet.core.GatewayDeps
+import io.github.kengirie.bouquet.core.NoRelayAnsweredException
 import io.github.kengirie.bouquet.core.SiteAddress
-import io.github.kengirie.bouquet.nostr.WriteRelaysResult
-import io.github.kengirie.bouquet.nostr.fetchBlossomServers
-import io.github.kengirie.bouquet.nostr.fetchManifest
-import io.github.kengirie.bouquet.nostr.fetchWriteRelays
+import io.github.kengirie.bouquet.core.SiteLookup
+import io.github.kengirie.bouquet.core.manifestServerList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -29,9 +27,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * Selects which surface a successful resolution should launch into. The
- * resolve pipeline (write relays → manifest → Blossom servers) is the
- * same for both targets — only the final one-shot navigation event
- * differs.
+ * lookups are the same for both targets — only the final one-shot navigation
+ * event differs.
  */
 enum class OpenTarget { Browser, WebView }
 
@@ -74,7 +71,7 @@ data class AddressDisplay(
 
 /**
  * State machine for the "Open" flow. Transitions: Idle → InProgress(stage)
- * progresses through the three fetch stages, then either resets to Idle on
+ * progresses through the fetch stages it needs, then either resets to Idle on
  * success (with a one-shot [HomeViewModel.HomeEvent.LaunchViewer] or
  * [HomeViewModel.HomeEvent.LaunchBrowser] event) or lands on [Failure]
  * which is rendered inline by HomeScreen.
@@ -107,9 +104,8 @@ class SiteNotFoundException(message: String) : Exception(message)
 
 /**
  * Abstracts the Nostr-side resolution flow used by the "Open" button. The
- * default implementation drives the live [BouquetApplication] NostrClient
- * to populate the persistent caches that ViewerActivity will subsequently
- * read from; tests inject a fake.
+ * default implementation fills the persistent caches that ViewerActivity will
+ * subsequently read from; tests inject a fake.
  */
 interface SiteResolver {
     suspend fun resolve(
@@ -119,52 +115,37 @@ interface SiteResolver {
 }
 
 /**
- * Production resolver: runs the full kind 10002 → manifest → kind 10063
- * pipeline against the live Quartz NostrClient. Each network call hops to
- * [Dispatchers.IO] explicitly even though `fetchOne` is suspending — the
- * underlying socket work isn't strictly main-safe and we want to mirror
- * the Phase 4-7 behavior. The fetches populate the persistent caches as a
- * side effect; nothing is returned because HomeScreen no longer renders a
- * manifest summary.
+ * Production resolver: looks up what the gateway needs to show the site, so that
+ * it finds it in the caches it shares with us. Always asks the relays for the
+ * manifest, so that an update shows when the site is opened again. Only if none
+ * answers, a site opened before is shown as it was then.
  */
-class DefaultSiteResolver(private val app: BouquetApplication) : SiteResolver {
+class DefaultSiteResolver(private val deps: GatewayDeps) : SiteResolver {
     override suspend fun resolve(
         address: SiteAddress,
         progress: ResolutionProgress,
     ) {
-        progress.report(ResolutionState.InProgress.Stage.FETCHING_WRITE_RELAYS)
-        val lookupRelays: Set<NormalizedRelayUrl> = Defaults.DEFAULT_LOOKUP_RELAYS.toSet()
+        val lookup = SiteLookup(address, deps, refresh = true)
 
-        val writeResult: WriteRelaysResult = withContext(Dispatchers.IO) {
-            app.nostrClient.fetchWriteRelays(
-                pubkey = address.pubkey,
-                lookupRelays = lookupRelays,
-            )
-        }
+        progress.report(ResolutionState.InProgress.Stage.FETCHING_WRITE_RELAYS)
+        withContext(Dispatchers.IO) { lookup.relays() }
 
         progress.report(ResolutionState.InProgress.Stage.FETCHING_MANIFEST)
-        val manifestRelays: Set<NormalizedRelayUrl> =
-            writeResult.relays.toSet().ifEmpty { Defaults.DEFAULT_LOOKUP_RELAYS.toSet() }
-
-        // Throw early if the manifest is missing — bubbles up as a
-        // ResolutionState.Failure rendered inline by HomeScreen. We don't
-        // need the manifest object itself; fetchManifest populates the
-        // persistent cache that ViewerActivity will read on launch.
-        withContext(Dispatchers.IO) {
-            app.nostrClient.fetchManifest(address, manifestRelays)
-        } ?: throw SiteNotFoundException(
-            "Site not found. No manifest event was published for this address.",
-        )
-
-        progress.report(ResolutionState.InProgress.Stage.FETCHING_BLOSSOM_SERVERS)
-        withContext(Dispatchers.IO) {
-            app.nostrClient.fetchBlossomServers(
-                pubkey = address.pubkey,
-                relays = manifestRelays,
+        val manifest = withContext(Dispatchers.IO) { lookup.manifest() }
+            ?: throw SiteNotFoundException(
+                "Site not found. No manifest event was published for this address.",
             )
+
+        // Without servers in the manifest, the gateway needs the author's list
+        // for the first file. Look it up here, where the user sees the progress.
+        if (manifestServerList(manifest).isEmpty()) {
+            progress.report(ResolutionState.InProgress.Stage.FETCHING_BLOSSOM_SERVERS)
+            try {
+                withContext(Dispatchers.IO) { lookup.blossomServers() }
+            } catch (_: NoRelayAnsweredException) {
+                // The gateway can still serve the files we have saved.
+            }
         }
-        // An empty Blossom server list is fine — Gateway falls back to
-        // built-in defaults.
     }
 }
 
@@ -308,7 +289,7 @@ class HomeViewModel(
                 val app = this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
                     as BouquetApplication
                 val saved = this.createSavedStateHandle()
-                HomeViewModel(saved, DefaultSiteResolver(app))
+                HomeViewModel(saved, DefaultSiteResolver(app.gatewayDeps))
             }
         }
     }

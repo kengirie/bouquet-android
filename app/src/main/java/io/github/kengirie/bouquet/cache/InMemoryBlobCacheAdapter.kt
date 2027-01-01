@@ -6,15 +6,15 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Phase 8 in-memory stand-in for the Phase 9 [FileBlobCache]. Blobs are
- * keyed by their SHA-256 hex string and survive only for the lifetime of
- * the process.
+ * keyed by their author and SHA-256 hex string and survive only for the
+ * lifetime of the process.
  */
 class InMemoryBlobCacheAdapter : BlobCacheAdapter {
-    private val store = ConcurrentHashMap<String, CachedBlob>()
+    private val store = ConcurrentHashMap<Pair<String, String>, CachedBlob>()
 
-    override suspend fun get(sha256: String): CachedBlob? = store[sha256]
+    override suspend fun get(author: String, sha256: String): CachedBlob? = store[author to sha256]
 
-    override suspend fun set(sha256: String, body: ByteArray, contentType: String) {
-        store[sha256] = CachedBlob(body, contentType)
+    override suspend fun set(author: String, sha256: String, body: ByteArray, contentType: String) {
+        store[author to sha256] = CachedBlob(body, contentType)
     }
 }

@@ -238,6 +238,21 @@ class JsonEventCacheTest {
         assertNull(JsonEventCache(cacheFile(), ttlMs).get("k", allowStale = true))
     }
 
+    @Test
+    fun `file written by version 0_3_1 is read`() = runTest {
+        val id = "1".repeat(64)
+        val sig = "2".repeat(128)
+        val event = """{\"id\":\"$id\",\"pubkey\":\"$pubkey\",\"created_at\":1700000000,\"kind\":15128,""" +
+            """\"tags\":[[\"title\",\"日本語 \\\"A\\\" \\\\ 🌸\"]],\"content\":\"\",\"sig\":\"$sig\"}"""
+        cacheFile().writeText("""{"version":2,"entries":[["manifest:x",{"event":"$event","savedAt":1000}],["broken"],["k",{}]]}""")
+
+        val cache = JsonEventCache(cacheFile(), ttlMs, now = { 1_000 })
+        val read = cache.get("manifest:x") as RootSiteEvent
+        assertEquals(id, read.id)
+        assertEquals("日本語 \"A\" \\ 🌸", read.title())
+        assertNull(cache.get("k", allowStale = true))
+    }
+
     // ── 12. Garbage file → empty cache, no crash ──────────────────────────
 
     @Test

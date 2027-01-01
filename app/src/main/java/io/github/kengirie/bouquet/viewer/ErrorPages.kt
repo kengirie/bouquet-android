@@ -17,7 +17,7 @@ internal fun hintForStatus(status: Int): String = when (status) {
     404 -> "The site or the requested path doesn't exist on Nostr."
     405 -> "That HTTP method is not allowed on the viewer. Only GET and HEAD are supported."
     500 -> "Something went wrong inside the gateway."
-    502 -> "Could not fetch the blob from any Blossom server. The file may be unavailable or all servers are unreachable."
+    502 -> "The site or file could not be downloaded. It may no longer be available, or the servers may be unreachable."
     else -> "The gateway returned an error."
 }
 

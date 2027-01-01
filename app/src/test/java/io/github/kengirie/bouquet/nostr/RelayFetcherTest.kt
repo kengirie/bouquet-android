@@ -16,6 +16,7 @@ import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
 import com.vitorpamplona.quartz.nip5aStaticWebsites.NamedSiteEvent
 import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
 import io.github.kengirie.bouquet.config.Defaults
+import io.github.kengirie.bouquet.core.NoRelayAnsweredException
 import io.github.kengirie.bouquet.core.SiteAddress
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +38,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.Closeable
@@ -284,6 +286,22 @@ class RelayFetcherTest {
         }
         assertEquals(1, got.size)
         assertNull(assertFasterThan(TIMEOUT_MS / 2, "silent") { client.fetchOne(setOf(silent), rootFilter, timeoutMs = 1_000) })
+    }
+
+    @Test
+    fun `fetchOneOrThrow tells there is none from could not ask`() {
+        fun ask(vararg relays: NormalizedRelayUrl) =
+            runBlocking { client.fetchOneOrThrow(relays.toSet(), rootFilter, timeoutMs = 2_000) }
+
+        val closing = relay { ws, subId -> ws.send("""["CLOSED","$subId","error: shutting down"]""") }
+        val silent = relay { _, _ -> }
+        val lying = relay(rootSite(attacker))
+        assertThrows(NoRelayAnsweredException::class.java) { ask() }
+        assertThrows(NoRelayAnsweredException::class.java) { ask(rejectingRelay(), refusingRelay(), closing, silent) }
+        assertNull("one relay has none", ask(relay(), rejectingRelay(), silent))
+        assertNull("one relay has only a forged one", ask(lying))
+        val root = rootSite(author)
+        assertEquals(root.id, ask(rejectingRelay(), relay(root))?.id)
     }
 
     // ── Problems we had with Quartz. Check these after every update. ──────

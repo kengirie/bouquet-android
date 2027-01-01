@@ -35,6 +35,9 @@ object Defaults {
     const val BLOB_TIMEOUT_MS = 15_000L
     const val EVENT_CACHE_TTL_MS = 5L * 60_000L // 5 minutes
 
+    /** Short, because a relay that has the event may just have been down. */
+    const val FAILED_LOOKUP_TTL_MS = 60_000L
+
     // Timeline discovery aggregates events across multiple relays until all
     // have answered or failed or this timeout elapses, so it needs more
     // headroom than the single-event fetchOne flow.
