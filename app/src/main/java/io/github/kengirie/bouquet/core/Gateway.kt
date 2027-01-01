@@ -7,6 +7,7 @@ import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
 import com.vitorpamplona.quartz.nip65RelayList.AdvertisedRelayListEvent
 import com.vitorpamplona.quartz.nipB7Blossom.BlossomServersEvent
 import io.github.kengirie.bouquet.config.Defaults
+import io.github.kengirie.bouquet.nostr.writeRelaysToAsk
 import java.io.IOException
 
 // ── Public types ──────────────────────────────────────────────────────────
@@ -367,13 +368,8 @@ private suspend fun getBlossomServers(
 
 // ── Pure typed-event accessors ────────────────────────────────────────────
 
-/**
- * `writeRelaysNorm()` returns null when there are zero `r write` tags,
- * not an empty list — see `AdvertisedRelayListEvent.writeRelaysNorm`. We
- * coalesce here so callers always get a list.
- */
 private fun parseWriteRelays(event: Event): List<NormalizedRelayUrl> =
-    (event as? AdvertisedRelayListEvent)?.writeRelaysNorm() ?: emptyList()
+    (event as? AdvertisedRelayListEvent)?.writeRelaysToAsk() ?: emptyList()
 
 private fun parseBlossomServers(event: Event): List<String> =
     (event as? BlossomServersEvent)?.servers() ?: emptyList()

@@ -4,6 +4,7 @@ import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.relay.client.NostrClient
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
+import com.vitorpamplona.quartz.nip01Core.relay.normalizer.isDialableFromOthers
 import com.vitorpamplona.quartz.nip5aStaticWebsites.NamedSiteEvent
 import com.vitorpamplona.quartz.nip5aStaticWebsites.RootSiteEvent
 import com.vitorpamplona.quartz.nip65RelayList.AdvertisedRelayListEvent
@@ -42,18 +43,25 @@ suspend fun NostrClient.fetchWriteRelays(
     )
 
     // EventFactory.create routes by kind during deserialization, so we
-    // expect the typed subclass straight off the wire (see EventDeserializer
-    // in Quartz). `as?` is purely defensive.
+    // expect the typed subclass straight off the wire. `as?` is purely
+    // defensive.
     val typed = event as? AdvertisedRelayListEvent
         ?: return WriteRelaysResult(defaultLookupRelays, fromKind10002 = false)
 
-    val writes = typed.writeRelaysNorm()
-    return if (writes.isNullOrEmpty()) {
+    val writes = typed.writeRelaysToAsk()
+    return if (writes.isEmpty()) {
         WriteRelaysResult(defaultLookupRelays, fromKind10002 = false)
     } else {
         WriteRelaysResult(writes, fromKind10002 = true)
     }
 }
+
+/**
+ * The relays the author writes to, without those we must not connect to on
+ * someone else's word, such as ones in the local network.
+ */
+internal fun AdvertisedRelayListEvent.writeRelaysToAsk(): List<NormalizedRelayUrl> =
+    allWriteRelaysNorm().orEmpty().filter { it.isDialableFromOthers() }
 
 /**
  * Fetch the site manifest event for [address]:

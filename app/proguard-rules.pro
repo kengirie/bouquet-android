@@ -4,17 +4,20 @@
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
+# Do not rename anything. The source is public, and renaming makes stack traces
+# and the class names in error messages unreadable. Quartz 1 used to ask for this
+# in its own rules.
+-dontobfuscate
+
 # ── Bouquet release rules ────────────────────────────────────────────────
 
-# Keep Quartz event classes — they're deserialized via Jackson + EventFactory
-# routing on `kind`, which uses reflection on subtypes. Without this, R8 might
-# strip unreferenced subclasses (RootSiteEvent, NamedSiteEvent, etc.) since
-# nothing calls their constructors directly in app code.
+# Keep all of Quartz, so that R8 cannot strip anything its JSON parsing and
+# event classes need.
 -keep class com.vitorpamplona.quartz.** { *; }
 -keep interface com.vitorpamplona.quartz.** { *; }
 -dontwarn com.vitorpamplona.quartz.**
 
-# Jackson annotations — used by Quartz's deserializers
+# Jackson — used by our caches
 -keepattributes *Annotation*, EnclosingMethod, Signature, InnerClasses
 -keep class com.fasterxml.jackson.** { *; }
 -dontwarn com.fasterxml.jackson.databind.**

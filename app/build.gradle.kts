@@ -34,9 +34,7 @@ val canSignRelease = releaseKeystoreFile.exists() &&
 android {
     namespace = "io.github.kengirie.bouquet"
     compileSdk {
-        version = release(36) {
-            minorApiLevel = 1
-        }
+        version = release(37)
     }
 
     defaultConfig {
@@ -84,6 +82,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
     }
+    testOptions {
+        // Quartz logs messages it cannot parse. Without this, android.util.Log
+        // throws in unit tests, and the rest of the connection is lost.
+        unitTests.isReturnDefaultValues = true
+    }
     buildFeatures {
         compose = true
     }
@@ -113,6 +116,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.nanohttpd)
+    implementation(libs.jackson.databind)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.okhttp.mockwebserver)
