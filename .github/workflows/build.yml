@@ -115,3 +115,26 @@ jobs:
           SIGN_WITH: ${{ secrets.ZAPSTORE_SIGN_WITH }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./zsp publish -quiet
+
+  # A job of its own, so that running it again does not build and upload again.
+  published:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # On main it checks the latest release, which shows early if the check
+      # itself stops working.
+      - name: Check that people can get the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [ "$GITHUB_REF_TYPE" = tag ] || tag="$(gh release view --json tagName --jq .tagName)"
+          ./scripts/check-published.sh "$tag"

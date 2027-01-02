@@ -6,42 +6,11 @@
 # Usage: scripts/check-release.sh <apk>         what must always hold on main
 #        scripts/check-release.sh <apk> <tag>   the above, and that the tag fits
 #
-# Needs Java, jq, ANDROID_HOME, zsp (./zsp or $ZSP) with SIGN_WITH set, and for
+# Needs Java 17, jq, ANDROID_HOME, zsp (./zsp or $ZSP) with SIGN_WITH set, and for
 # a tag also an authenticated gh.
 set -euo pipefail
 
-# SHA-256 of the release certificate. Android refuses to update an installed
-# app to an APK signed with any other key.
-readonly RELEASE_CERT=edf77dfd5221e8ab169e69438f2fbda98bafdcbbedc040a2c150e8919c2804c5
-# The Nostr key that publishes on Zapstore, the pubkey in zapstore.yaml in hex.
-readonly PUBLISHER=83279ad28eec4785e2139dc529a9650fdbb424366d4645e5c2824f7cbd49240d
-
-failed=0
-fail() {
-  echo "::error::$1"
-  failed=1
-}
-
-# However the script ends, it only succeeds if it got through every check.
-passed=0
-work="$(mktemp -d)"
-finish() {
-  rm -rf "$work"
-  [ "$passed" -eq 0 ] || return 0
-  [ "$failed" -ne 0 ] || echo "::error::The release could not be checked. See the message above."
-  exit 1
-}
-trap finish EXIT
-
-# Prints versionCode or versionName of an APK.
-apk_field() {
-  "$tools/aapt2" dump badging "$1" | sed -n "s/^package:.* $2='\([^']*\)'.*/\1/p"
-}
-
-# Prints the commit an APK was built from, which Gradle stores in it.
-apk_commit() {
-  { unzip -p "$1" META-INF/version-control-info.textproto 2> /dev/null || true; } | sed -n 's/.*revision: "\(.*\)".*/\1/p'
-}
+. "$(dirname "$0")/release-lib.sh"
 
 # Succeeds if a jq condition holds for the events zsp would publish.
 events_match() {
@@ -57,22 +26,18 @@ fi
 apk="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 cd "$(dirname "$0")/.."
 
-[ -n "${ANDROID_HOME:-}" ] || { echo "ANDROID_HOME must point to the Android SDK."; exit 1; }
-tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+find_android_tools
 
 version_name="$(apk_field "$apk" versionName)"
 version_code="$(apk_field "$apk" versionCode)"
 echo "APK: version $version_name, versionCode $version_code"
 
-certs="$("$tools/apksigner" verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p' | sort -u | tr '\n' ' ')"
-if [ "$certs" != "$RELEASE_CERT " ]; then
-  fail "The APK is not signed with the release key (found: ${certs:-none}). Check the KEYSTORE_* and KEY_* secrets."
-fi
+check_signature "$apk" "The APK" "Check the KEYSTORE_* and KEY_* secrets."
 
 # Rehearse the Zapstore release: offline, zsp signs the events it would publish
 # but sends nothing. Never print them, because anyone could then publish them.
 if "${ZSP:-./zsp}" publish -quiet --offline > "$work/events.json" 2> "$work/zsp.log" < /dev/null; then
-  sha="$(shasum -a 256 "$apk" | cut -d ' ' -f 1)"
+  sha="$(sha256 "$apk")"
   if ! events_match 'map(.kind) | sort == [3063, 30063, 32267]'; then
     fail "zsp would not publish exactly one app, release and asset event."
   fi
@@ -102,6 +67,20 @@ if [ $# -eq 2 ]; then
   tag="$2"
   if [ "$tag" != "v$version_name" ]; then
     fail "The tag is '$tag', but the APK is version $version_name. Expected 'v$version_name'."
+  fi
+
+  # Zapstore wants a proof (NIP-C1, a "claim") that the publisher also holds the
+  # release key. Once there was one, the relay holds releases back when it has
+  # expired, and it has announced to do the same for apps that never had one.
+  # The newest valid proof counts. It may name the publisher as a delegate.
+  if ! ask_zapstore "{\"kinds\":[30509],\"#d\":[\"$RELEASE_CERT\"]}" > "$work/proofs.json"; then
+    fail "Zapstore's relay cannot be asked for the proof for the release key. Try again later."
+  elif ! jq -se --arg publisher "$PUBLISHER" 'map(select(any(.tags[]; .[0] == "revoked") | not)
+      | .until = (.tags | map(select(.[0] == "expiry")[1])[0] | tonumber) | select(.until > now))
+      | max_by(.created_at)
+      | .until > now + 30 * 24 * 3600 and (.pubkey == $publisher or any(.tags[]; . == ["delegation", $publisher]))' \
+      "$work/proofs.json" > /dev/null; then
+    fail "Zapstore has no proof for the release key that lets this publisher publish for another 30 days. Sign in to https://zapstore.dev/apps/$(apk_field "$apk" name) with the pubkey from zapstore.yaml, and claim the app or renew the proof."
   fi
 
   gh release list --limit 100 --json tagName,publishedAt,isDraft > "$work/releases.json"
